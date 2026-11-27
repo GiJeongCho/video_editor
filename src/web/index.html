@@ -40,11 +40,13 @@
           <div id="stage" class="stage" hidden>
             <video id="video" playsinline preload="auto"></video>
             <div id="layer" class="layer"></div>
+            <div id="timecode" class="timecode" aria-hidden="true"></div>
           </div>
         </div>
         <div class="transport">
           <button id="play" type="button" disabled aria-label="재생">▶</button>
-          <span id="time" class="time">00:00.00 / 00:00.00</span>
+          <button id="time" type="button" class="time" title="눌러서 프레임 표시와 바꾸기"><span id="time-now">00:00.00</span><span id="time-total"> / 00:00.00</span></button>
+          <button id="show-timecode" type="button" class="active" aria-pressed="true" title="영상 위에 시간 표시">시간 표시</button>
           <form id="jump-form" class="jump"><input id="jump" type="text" placeholder="이동 (예: 1:23)" aria-label="이동할 시간"></form>
           <span class="spacer"></span>
           <button id="undo" type="button" disabled title="Ctrl+Z">되돌리기</button>
@@ -97,7 +99,8 @@
             <div id="lane-effects" class="lane"></div>
             <div id="lane-sounds" class="lane"></div>
             <div id="marked" class="marked" hidden></div>
-            <div id="playhead" class="playhead"></div>
+            <div id="playhead" class="playhead"><span id="playhead-time" class="playhead-time"></span></div>
+            <div id="hover-time" class="hover-time" hidden></div>
           </div>
         </div>
       </div>

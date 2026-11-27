@@ -48,7 +48,11 @@ button.active { outline: 2px solid var(--accent); outline-offset: 1px; }
 .overlay .handle { position: absolute; right: -7px; bottom: -7px; width: 14px; height: 14px; border-radius: 3px; background: var(--accent); cursor: nwse-resize; }
 .transport { display: flex; align-items: center; gap: 10px; padding: 9px 14px; border-top: 1px solid var(--border); }
 .transport #play { width: 42px; }
-.time { font: .9rem ui-monospace, monospace; color: var(--muted); white-space: nowrap; }
+button.time { border: 0; background: none; padding: 0 4px; font-family: ui-monospace, "Cascadia Mono", Consolas, monospace; font-weight: 700; }
+#time-now { font-size: 1.5rem; color: #fff; letter-spacing: .02em; }
+#time-total { font-size: .9rem; color: var(--muted); font-weight: 500; }
+.timecode { position: absolute; left: 10px; top: 10px; padding: 3px 9px; border-radius: 6px; background: rgba(0, 0, 0, .55); color: #fff; font: 700 clamp(.8rem, 2.2vw, 1.15rem) ui-monospace, "Cascadia Mono", Consolas, monospace; pointer-events: none; z-index: 3; }
+.timecode:empty { display: none; }
 .jump { width: 150px; }
 .spacer { flex: 1; }
 
@@ -96,5 +100,7 @@ button.active { outline: 2px solid var(--accent); outline-offset: 1px; }
 .marked { position: absolute; top: 0; bottom: 0; min-width: 2px; background: rgba(181, 163, 255, .14); border-left: 1px solid var(--accent); border-right: 1px solid var(--accent); pointer-events: none; }
 .playhead { position: absolute; top: 0; bottom: 0; width: 2px; margin-left: -1px; background: #ff6b81; pointer-events: none; z-index: 2; }
 .playhead::before { content: ""; position: absolute; top: 0; left: -5px; border: 6px solid transparent; border-top-color: #ff6b81; }
+.playhead-time { position: absolute; top: 2px; left: 6px; padding: 0 5px; border-radius: 4px; background: #ff6b81; color: #1a0a10; font: 700 .7rem ui-monospace, monospace; white-space: nowrap; }
+.hover-time { position: absolute; top: 2px; padding: 0 5px; transform: translateX(-50%); border-radius: 4px; background: #272a38; border: 1px solid #42485d; color: #f2f3fa; font: .7rem ui-monospace, monospace; white-space: nowrap; pointer-events: none; z-index: 3; }
 #status { min-height: 25px; margin-top: 9px; color: var(--accent); overflow-wrap: anywhere; }
 @media (max-width: 900px) { header { flex-wrap: wrap; } .workspace { grid-template-columns: 1fr; } .zoom { margin-left: 0; } }

@@ -46,6 +46,16 @@ function clock(t) {
   return (hours ? hours + ":" : "") + minutes + ":" + secs + "." + String(centis % 100).padStart(2, "0");
 }
 
+// Timecode with frames, as editors show it: 00:01:23:15 is frame 15 of second 83.
+function frameClock(t, frame) {
+  const whole = Math.max(0, Math.floor(t / US));
+  const frames = Math.floor(Math.max(0, t - whole * US) / frame + 1e-6);
+  const two = value => String(value).padStart(2, "0");
+  return [Math.floor(whole / 3600), Math.floor(whole / 60) % 60, whole % 60, frames].map(two).join(":");
+}
+
+let showFrames = false;  // The transport time shows frames instead of hundredths.
+
 function parseClock(text) {
   const parts = text.trim().split(":");
   if (parts.length > 3 || !parts.every((part, i) => (i === parts.length - 1 ? /^\d+(\.\d+)?$/ : /^\d+$/).test(part))) {
@@ -897,7 +907,13 @@ function renderTimeline() {
 
 function renderFrameState() {
   $("playhead").style.left = x(playhead) + "px";
-  $("time").textContent = clock(playhead) + " / " + clock(total());
+  const now = showFrames && clips.length
+    ? frameClock(playhead, sources[clips[locate(playhead).index].src].frame) : clock(playhead);
+  $("time-now").textContent = now;
+  $("time-total").textContent = " / " + (showFrames && clips.length
+    ? frameClock(total(), sources[clips[0].src].frame) : clock(total()));
+  $("playhead-time").textContent = clock(playhead);
+  $("timecode").textContent = $("show-timecode").getAttribute("aria-pressed") === "true" && clips.length ? now : "";
   for (const element of layer.children) {
     if (!element.dataset.id) continue;  // The box being drawn.
     const item = find("overlay", element.dataset.id);
@@ -1224,7 +1240,24 @@ const actions = {
   play: togglePlay, undo, redo, export: exportVideo,
   "open-project": openProject, "open-project-empty": openProject, restore: restoreAutosave,
   "save-project": () => saveProject(false), "save-as": () => saveProject(true),
+  time: () => { showFrames = !showFrames; renderFrameState(); },
+  "show-timecode": () => {
+    const on = $("show-timecode").getAttribute("aria-pressed") !== "true";
+    $("show-timecode").setAttribute("aria-pressed", String(on));
+    $("show-timecode").classList.toggle("active", on);
+    renderFrameState();
+  },
 };
+
+// Hovering the ruler shows the time under the pointer.
+$("ruler").addEventListener("pointermove", event => {
+  if (!clips.length) return;
+  const t = clamp(timeAt(event.clientX), 0, total());
+  $("hover-time").hidden = false;
+  $("hover-time").style.left = x(t) + "px";
+  $("hover-time").textContent = clock(t);
+});
+$("ruler").addEventListener("pointerleave", () => { $("hover-time").hidden = true; });
 for (const [id, action] of Object.entries(actions)) $(id).addEventListener("click", action);
 
 $("path-form").addEventListener("submit", event => {
