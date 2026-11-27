@@ -21,9 +21,11 @@ import subprocess
 import sys
 import tempfile
 import threading
+from urllib.parse import parse_qs, unquote, urlsplit
 from uuid import uuid4
 import webbrowser
 
+import analysis
 from jobs import Jobs
 from media import ffmpeg_tool, inspect_media
 from project import autosave_summary, read_project, save_project
@@ -38,6 +40,8 @@ ASSET_PATH = re.compile(r"/(?:[a-z0-9-]+/)*[a-z0-9-]+\.(?:html|css|js)")
 CHUNK = 1024 * 1024
 MAX_REQUEST = 4 * 1024 * 1024
 MAX_PICTURE = 20 * 1024 * 1024
+MAX_UPLOAD = 50 * 1024 ** 3
+SAFE_NAME = re.compile(r'[<>:"/\\|?*\x00-\x1f]')
 PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
 RANGE = re.compile(r"bytes=(\d*)-(\d*)")
 KINDS = {
@@ -78,10 +82,30 @@ def show_dialog(ask, **options):
     return path or None
 
 
-def choose_file(kind):
-    label, patterns = KINDS[kind]
-    return show_dialog("askopenfilename", title=f"{label} 파일 선택",
-                       filetypes=[(label, patterns), ("모든 파일", "*.*")])
+def choose_file(kind, multiple=False):
+    """Ask for a file (or several); "media" offers every kind the editor opens."""
+    if kind == "media":
+        patterns = " ".join(KINDS[name][1] for name in ("video", "audio", "image"))
+        types = [("영상·소리·그림", patterns)] + [KINDS[name] for name in ("video", "audio", "image")]
+        title = "가져올 파일 선택"
+    else:
+        label, patterns = KINDS[kind]
+        types, title = [(label, patterns)], f"{label} 파일 선택"
+    ask = "askopenfilenames" if multiple else "askopenfilename"
+    result = show_dialog(ask, title=title, filetypes=[*types, ("모든 파일", "*.*")])
+    if multiple:
+        return list(result or [])
+    return result
+
+
+def unique_path(folder, name):
+    """A path for `name` in `folder` that does not exist yet ("name (2).ext" ...)."""
+    name = SAFE_NAME.sub("_", name.replace("\\", "/").rsplit("/", 1)[-1]).strip(" .") or "file"
+    stem, suffix = Path(name).stem, Path(name).suffix
+    for number in itertools.count(1):
+        candidate = folder / (f"{stem} ({number}){suffix}" if number > 1 else name)
+        if not candidate.exists():
+            return candidate
 
 
 def choose_project_path(near):
@@ -134,6 +158,16 @@ class EditorHandler(BaseHTTPRequestHandler):
         return self.headers.get("Host") == f"127.0.0.1:{self.server.server_port}"
 
     def do_GET(self):
+        url = urlsplit(self.path)
+        if url.path.startswith(("/api/thumb/", "/api/peaks/")):
+            if not self.local_host():
+                self.send_error(403)
+                return
+            try:
+                self.send_analysis(url)
+            except ConnectionError:
+                pass
+            return
         if self.path == "/api/status":
             try:
                 ffmpeg_tool("ffmpeg")
@@ -187,6 +221,40 @@ class EditorHandler(BaseHTTPRequestHandler):
         self.respond(200, ASSET_TYPES[file.suffix], len(body))
         self.wfile.write(body)
 
+    def send_analysis(self, url):
+        """Thumbnails and waveform peaks for the timeline, cached."""
+        kind, _, token = url.path.removeprefix("/api/").partition("/")
+        source = self.server.sources.get(token)
+        if source is None:
+            self.send_error(404)
+            return
+        try:
+            if kind == "thumb":
+                if source["kind"] != "video":
+                    self.send_error(404)
+                    return
+                at = int(parse_qs(url.query).get("t", ["0"])[0])
+                at = max(0, min(at, source["duration"] - source["frame"]))
+                key = analysis.cache_key(source["path"], "thumb", at)
+                body = self.server.thumbs.get(key) or self.server.thumbs.put(
+                    key, analysis.thumbnail(source["path"], at, source["video_index"]))
+                content_type = "image/jpeg"
+            else:
+                if source.get("audio_index") is None:
+                    self.send_error(404)
+                    return
+                body = self.server.peaks_of(source)
+                content_type = "application/octet-stream"
+        except (subprocess.CalledProcessError, ValueError, OSError):
+            self.send_error(404)
+            return
+        self.send_response(200)
+        self.send_header("Content-Type", content_type)
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "private, max-age=86400")
+        self.end_headers()
+        self.wfile.write(body)
+
     def send_media(self, path):
         """Send the file, or the byte range the preview asked for so it can seek."""
         size = path.stat().st_size
@@ -229,8 +297,11 @@ class EditorHandler(BaseHTTPRequestHandler):
                   "/api/picture": self.save_picture, "/api/export": self.export,
                   "/api/project/open": self.open_project, "/api/project/save": self.save_project,
                   "/api/autosave": self.autosave, "/api/autosave/restore": self.restore_autosave,
-                  "/api/reveal": self.reveal}
+                  "/api/reveal": self.reveal, "/api/frame": self.save_frame}
+        url = urlsplit(self.path)
         route = routes.get(self.path)
+        if url.path == "/api/upload":
+            route = lambda: self.upload(parse_qs(url.query))  # noqa: E731
         cancel = re.fullmatch(r"/api/jobs/([\w-]+)/cancel", self.path)
         if cancel:
             route = lambda: self.cancel_job(cancel.group(1))  # noqa: E731
@@ -274,10 +345,56 @@ class EditorHandler(BaseHTTPRequestHandler):
                 **{key: info[key] for key in PUBLIC if key in info}}
 
     def browse(self):
-        kind = self.read_json().get("kind", "video")
-        if kind not in KINDS:
+        data = self.read_json()
+        kind = data.get("kind", "video")
+        if kind not in KINDS and kind != "media":
             raise ValueError("알 수 없는 파일 종류입니다.")
-        self.send_json(200, {"path": choose_file(kind)})
+        if data.get("multiple"):
+            self.send_json(200, {"paths": choose_file(kind, multiple=True)})
+        else:
+            self.send_json(200, {"path": choose_file(kind)})
+
+    def upload(self, query):
+        """Copy a file dropped on the page into the editor's media folder, then open it."""
+        name = unquote(query.get("name", [""])[0])
+        size = int(self.headers.get("Content-Length") or -1)
+        if not name or not 0 < size <= MAX_UPLOAD:
+            raise ValueError("가져올 파일이 없습니다.")
+        folder = self.server.folder("media")
+        with self.server.lock:  # Two uploads of one name must not pick the same path.
+            path = unique_path(folder, name)
+            partial = path.with_name(path.name + ".part")
+            partial.touch()
+        try:
+            with partial.open("wb") as file:
+                remaining = size
+                while remaining:
+                    chunk = self.rfile.read(min(remaining, CHUNK))
+                    if not chunk:
+                        raise ConnectionError("Upload ended early.")
+                    file.write(chunk)
+                    remaining -= len(chunk)
+            partial.rename(path)
+        finally:
+            partial.unlink(missing_ok=True)
+        try:
+            self.send_json(200, self.register(path))
+        except ValueError:
+            path.unlink(missing_ok=True)
+            raise
+
+    def save_frame(self):
+        """Save the frame of a video at a time as a picture (a freeze frame)."""
+        data = self.read_json()
+        source = self.server.sources.get(data.get("source"))
+        at = data.get("t")
+        if source is None or source["kind"] != "video" or type(at) is not int or at < 0:
+            raise ValueError("정지 화면을 만들 영상을 찾을 수 없습니다.")
+        at = min(at, max(0, source["duration"] - source["frame"]))
+        path = unique_path(self.server.folder("frames"),
+                           f"{source['path'].stem}-{at // 1000:07d}ms.png")
+        analysis.frame_png(source["path"], at, path, source["video_index"])
+        self.send_json(200, self.register(path))
 
     def open_source(self):
         data = self.read_json()
@@ -436,10 +553,15 @@ class EditorServer(ThreadingHTTPServer):
     # same port and receive requests meant for the first, so claim it exclusively.
     allow_reuse_address = os.name != "nt"
 
-    def __init__(self, address, handler, autosave=None):
+    def __init__(self, address, handler, autosave=None, data=None):
         self.sources = {}  # Id -> inspected media with its path.
         self.pictures = None  # Folder for captions drawn by the page, made on first use.
         self.autosave = autosave  # Autosave file; None turns autosave off.
+        # Folder for imported files, freeze frames, and caches; a temporary one
+        # (removed on close) when None.
+        self.data, self.temporary_data = data, None
+        self.thumbs = analysis.Cache(3000)
+        self.peaks = analysis.Cache(64)
         self.jobs = Jobs()
         self.exports = set()  # Output paths of exports still rendering.
         self.lock = threading.Lock()
@@ -450,9 +572,31 @@ class EditorServer(ThreadingHTTPServer):
             self.socket.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
         super().server_bind()
 
+    def folder(self, name):
+        if self.data is None and self.temporary_data is None:
+            self.temporary_data = Path(tempfile.mkdtemp(prefix="video-editor-data-"))
+        folder = (self.data or self.temporary_data) / name
+        folder.mkdir(parents=True, exist_ok=True)
+        return folder
+
+    def peaks_of(self, source):
+        """Waveform peaks of a file, kept in memory and in the cache folder."""
+        key = analysis.cache_key(source["path"], "peaks", source["audio_index"])
+        found = self.peaks.get(key)
+        if found is not None:
+            return found
+        file = self.folder("cache") / f"{key}.peaks"
+        if file.is_file():
+            return self.peaks.put(key, file.read_bytes())
+        data = analysis.peaks(source["path"], source["audio_index"])
+        file.write_bytes(data)
+        return self.peaks.put(key, data)
+
     def server_close(self):
         super().server_close()
         self.jobs.close()
+        if self.temporary_data is not None:
+            shutil.rmtree(self.temporary_data, ignore_errors=True)
         if self.pictures is not None:
             shutil.rmtree(self.pictures, ignore_errors=True)
 
@@ -464,7 +608,7 @@ def main():
     args = parser.parse_args()
     try:
         server = EditorServer(("127.0.0.1", args.port), EditorHandler,
-                              autosave=data_folder() / "autosave.vedit")
+                              autosave=data_folder() / "autosave.vedit", data=data_folder())
     except OSError as error:
         print(f"{args.port}번 포트를 열 수 없습니다: {error}\n"
               "이미 실행 중인 편집기 창을 닫거나 --port로 다른 포트를 지정하세요.",

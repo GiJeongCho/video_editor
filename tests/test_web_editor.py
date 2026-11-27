@@ -12,6 +12,7 @@ import shutil
 import threading
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 
 import pytest
@@ -313,3 +314,66 @@ def test_failed_export_reports_the_ffmpeg_error(server, call, make_video, tmp_pa
     job = wait_for(call, export(call, {"clips": [{"source": video["id"], "in": 0, "out": 2 * S}]}))
     assert job["state"] == "failed" and job["error"].startswith("FFmpeg 오류")
     assert not [path for path in tmp_path.iterdir() if path.name.startswith(".video-editor-")]
+
+
+def raw(server, method, path, body=b"", headers=()):
+    origin = f"http://127.0.0.1:{server.server_port}"
+    request = urllib.request.Request(origin + path, data=body if method == "POST" else None,
+                                     method=method, headers={"Origin": origin, **dict(headers)})
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    try:
+        with opener.open(request, timeout=60) as response:
+            return response.status, response.headers, response.read()
+    except urllib.error.HTTPError as error:
+        with error:
+            return error.code, error.headers, error.read()
+
+
+def test_upload_copies_a_dropped_file_and_opens_it(server, make_video):
+    data = make_video("plain.mp4", 6, 6).read_bytes()
+    name = urllib.parse.quote("../드롭:영상.mp4")
+    status, _, body = raw(server, "POST", f"/api/upload?name={name}", data)
+    opened = json.loads(body)
+    assert status == 200 and opened["kind"] == "video" and opened["duration"] == 6 * S
+    stored = Path(opened["path"])
+    assert stored.parent == server.folder("media") and stored.name == "드롭_영상.mp4"
+    assert stored.read_bytes() == data
+    status, _, body = raw(server, "POST", f"/api/upload?name={name}", data)
+    assert Path(json.loads(body)["path"]).name == "드롭_영상 (2).mp4"
+    status, _, body = raw(server, "POST", "/api/upload?name=notes.txt", b"not media")
+    assert status == 422 and not (server.folder("media") / "notes.txt").exists()
+
+
+def test_thumbnails_and_peaks_for_the_timeline(server, call, make_video):
+    video = open_path(call, make_video("plain.mp4", 6, 6), "video")
+    status, headers, body = call("GET", f"/api/thumb/{video['id']}?t={2 * S}")
+    assert status == 200 and headers["Content-Type"] == "image/jpeg" and body[:2] == b"\xff\xd8"
+    status, _, peaks = call("GET", f"/api/peaks/{video['id']}")
+    assert status == 200 and abs(len(peaks) - 600) <= 2  # 100 per second.
+    assert min(peaks[10:590]) == max(peaks[10:590]) == 31  # A steady tone at 1/8 of full scale.
+    assert list(server.folder("cache").glob("*.peaks"))  # Kept for the next time.
+    assert call("GET", "/api/thumb/unknown?t=0")[0] == 404
+    assert call("GET", f"/api/thumb/{video['id']}?t=0", headers={"Host": "attacker.example"})[0] == 403
+
+
+def test_freeze_frame_saves_a_picture(server, call, make_video):
+    video = open_path(call, make_video("plain.mp4", 6, 6), "video")
+    status, _, body = call("POST", "/api/frame", {"source": video["id"], "t": 2 * S})
+    picture = json.loads(body)
+    assert status == 200 and (picture["kind"], picture["width"], picture["height"]) == ("image", 320, 180)
+    assert Path(picture["path"]).parent == server.folder("frames")
+    assert call("POST", "/api/frame", {"source": "gone", "t": 0})[0] == 422
+
+
+def test_hidden_and_muted_tracks_leave_the_export(server, call, make_video, make_sound, streams,
+                                                  tmp_path):
+    source = tmp_path / "clip.mp4"
+    shutil.copy(make_video("plain.mp4", 6, 6), source)
+    video = open_path(call, source, "video")
+    sound = open_path(call, make_sound("beep.wav"), "audio")
+    project = {"clips": [{"source": video["id"], "in": 0, "out": 2 * S}],
+               "sounds": [{"source": sound["id"], "start": 0, "length": 500_000, "volume": 1}],
+               "tracks": {"videoMuted": True, "soundsMuted": True}}
+    job = wait_for(call, export(call, project))
+    assert job["state"] == "done"
+    assert set(streams(job["result"]["path"])) == {"video"}  # Nothing left to hear.

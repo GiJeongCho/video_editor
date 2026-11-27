@@ -166,3 +166,42 @@ def call(server):
                 return error.code, error.headers, error.read()
 
     return request
+
+
+@pytest.fixture(scope="session")
+def browser():
+    """Chrome or Edge through Playwright; tests using it are skipped without them."""
+    sync_api = pytest.importorskip("playwright.sync_api")
+    with sync_api.sync_playwright() as playwright:
+        for channel in ("chrome", "msedge"):  # Branded builds play H.264.
+            try:
+                launched = playwright.chromium.launch(
+                    channel=channel, args=["--autoplay-policy=no-user-gesture-required"])
+                break
+            except sync_api.Error:
+                continue
+        else:
+            pytest.skip("Chrome or Edge is not installed")
+        yield launched
+        launched.close()
+
+
+@pytest.fixture
+def editor(server, browser):
+    """Return open(path) -> page with that video loaded; fails on page errors."""
+    pages, errors = [], []
+
+    def open_video(path):
+        page = browser.new_page(viewport={"width": 1400, "height": 900})
+        page.on("pageerror", lambda error: errors.append(str(error)))
+        page.goto(f"http://127.0.0.1:{server.server_port}/")
+        page.fill("#path", str(path))
+        page.click("#open-path")  # Waits until the page has checked FFmpeg.
+        page.wait_for_function("document.getElementById('video').readyState >= 2")
+        pages.append(page)
+        return page
+
+    yield open_video
+    for page in pages:
+        page.close()
+    assert not errors, f"errors on the page: {errors}"

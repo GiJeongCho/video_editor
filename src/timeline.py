@@ -9,6 +9,8 @@ fractions (0-1) of the output frame. An edit holds:
     sounds     sound effects and music
     markers    named points on the timeline
     subtitles  a caption track with one shared style
+    tracks     hidden or muted tracks, which the export leaves out too
+    bin        every file the project keeps at hand, used or not
 
 check_edit validates and completes an edit (every field gets its default) for
 saving and opening. check_project then resolves the source ids against opened
@@ -322,6 +324,8 @@ CANVAS = {"width": integer(16, 8192, message="화면 크기가 잘못됐습니�
           "fps": number(1, 240, REQUIRED, "프레임 레이트가 잘못됐습니다."),
           "background": color("#000000")}
 SUBTITLE = {"start": ticks(), "end": ticks(), "text": text(500)}
+TRACKS = {"videoMuted": flag(), "effectsHidden": flag(), "captionsHidden": flag(),
+          "soundsMuted": flag(), "effectsLocked": flag(), "soundsLocked": flag()}
 
 
 def check_edit(data, kinds):
@@ -354,6 +358,8 @@ def check_edit(data, kinds):
             "style": fields(subtitles.get("style") or {}, SUBTITLE_STYLE),
             "items": [fields(item, SUBTITLE) for item in _list(subtitles.get("items", []))],
         },
+        "tracks": fields(data.get("tracks") or {}, TRACKS),
+        "bin": items("bin", source_ref(kinds, ("video", "audio", "image"))),
     }
     for item in edit["subtitles"]["items"]:
         if item["start"] >= item["end"]:
@@ -386,6 +392,16 @@ def check_project(data, sources):
     are cut to the length of the edit. Text must arrive drawn as a picture.
     """
     edit = check_edit(data, {key: info["kind"] for key, info in sources.items()})
+    tracks = edit["tracks"]
+    if tracks["videoMuted"]:
+        for clip in edit["clips"]:
+            clip["muted"] = True
+    if tracks["effectsHidden"]:
+        edit["overlays"] = []
+    if tracks["soundsMuted"]:
+        edit["sounds"] = []
+    if tracks["captionsHidden"]:
+        edit["subtitles"]["items"] = []
     clips = []
     for clip in edit["clips"]:
         if clip["kind"] == "video":

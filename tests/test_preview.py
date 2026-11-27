@@ -8,84 +8,21 @@ installed Chrome or Edge; skipped otherwise.
 
 import json
 import shutil
+import time
 
 import pytest
 
 from media import inspect_media
+from pages import (blank_page, draw, jump, preview, region_difference, settle, stage_point,
+                   wait_status)
 
-sync_api = pytest.importorskip("playwright.sync_api")
+pytest.importorskip("playwright.sync_api")
 
 # Frame-aligned (30 fps) cut starts that fall between the 250 ms timeupdate
 # ticks; starts on those ticks would hide the old bug.
 CUTS = [(1.1, 1.6), (2.6, 3.1), (4.1, 4.6)]
 KEPT_FRAMES = 135  # 6 s at 30 fps minus three 0.5 s cuts.
 
-
-
-@pytest.fixture(scope="module")
-def browser():
-    with sync_api.sync_playwright() as playwright:
-        for channel in ("chrome", "msedge"):  # Branded builds play H.264.
-            try:
-                launched = playwright.chromium.launch(
-                    channel=channel, args=["--autoplay-policy=no-user-gesture-required"])
-                break
-            except sync_api.Error:
-                continue
-        else:
-            pytest.skip("Chrome or Edge is not installed")
-        yield launched
-        launched.close()
-
-
-@pytest.fixture
-def editor(server, browser):
-    """Return open(path) -> page with that video loaded; fails on page errors."""
-    pages, errors = [], []
-
-    def open_video(path):
-        page = browser.new_page(viewport={"width": 1400, "height": 900})
-        page.on("pageerror", lambda error: errors.append(str(error)))
-        page.goto(f"http://127.0.0.1:{server.server_port}/")
-        page.fill("#path", str(path))
-        page.click("#open-path")  # Waits until the page has checked FFmpeg.
-        page.wait_for_function("document.getElementById('video').readyState >= 2")
-        pages.append(page)
-        return page
-
-    yield open_video
-    for page in pages:
-        page.close()
-    assert not errors, f"errors on the page: {errors}"
-
-
-def jump(page, seconds):
-    page.fill("#jump", str(seconds))
-    page.press("#jump", "Enter")
-
-
-def settle(page):
-    """Wait until the preview shows the picture for the playhead."""
-    page.wait_for_function("window.__editor.settled()", timeout=10_000)
-
-
-def preview(page):
-    """The preview picture as RGB bytes at its drawn size: (width, height, bytes)."""
-    settle(page)
-    shot = page.evaluate("() => window.__editor.pixels(0, 0, 1, 1)")
-    return shot["width"], shot["height"], bytes(shot["rgb"])
-
-
-def region_difference(first, second, width, box):
-    """Mean absolute RGB difference of two frames over a pixel box (x, y, w, h)."""
-    x, y, w, h = box
-    total = count = 0
-    for row in range(y, y + h):
-        start = (row * width + x) * 3
-        for a, b in zip(first[start:start + w * 3], second[start:start + w * 3]):
-            total += abs(a - b)
-            count += 1
-    return total / count
 
 
 def clip_count(page):
@@ -139,19 +76,6 @@ def test_copy_and_paste_a_clip_elsewhere(editor, make_video):
     page.keyboard.press("Control+v")
     assert clip_count(page) == 3
     assert page.inner_text("#time") == "00:08.00 / 00:08.00"
-
-
-def stage_point(page, x, y):
-    """Page coordinates of a point given as fractions of the preview picture."""
-    box = page.locator("#stage").bounding_box()
-    return box["x"] + x * box["width"], box["y"] + y * box["height"]
-
-
-def draw(page, x0, y0, x1, y1):
-    page.mouse.move(*stage_point(page, x0, y0))
-    page.mouse.down()
-    page.mouse.move(*stage_point(page, x1, y1), steps=5)
-    page.mouse.up()
 
 
 def test_mosaic_covers_the_part_drawn_on_the_preview(editor, make_video):
@@ -225,19 +149,6 @@ def test_mosaic_click_places_a_square_round_option_and_escape(editor, make_video
     assert [item["shape"] for item in sent[0]["project"]["overlays"]] == ["ellipse", "rect"]
 
 
-def blank_page(browser, server, errors):
-    page = browser.new_page(viewport={"width": 1400, "height": 900})
-    page.on("pageerror", lambda error: errors.append(str(error)))
-    page.goto(f"http://127.0.0.1:{server.server_port}/")
-    page.wait_for_selector("#open-project-empty:enabled")
-    return page
-
-
-def wait_status(page, start):
-    page.wait_for_function(f"document.getElementById('status').textContent.startsWith({json.dumps(start)})",
-                           timeout=30_000)
-
-
 def test_save_reopen_and_relink_a_moved_video(server, editor, browser, make_video, tmp_path):
     folder = tmp_path / "work"
     folder.mkdir()
@@ -263,7 +174,13 @@ def test_save_reopen_and_relink_a_moved_video(server, editor, browser, make_vide
     assert project_file.is_file() and page.inner_text("#filename") == "편집.vedit"
 
     moved = tmp_path / "moved.mp4"
-    shutil.move(folder / "clip.mp4", moved)
+    page.close()  # Thumbnails and the preview may still be reading the file.
+    for _ in range(50):
+        try:
+            shutil.move(folder / "clip.mp4", moved)
+            break
+        except PermissionError:  # Windows keeps a file in use from moving.
+            time.sleep(0.1)
     errors = []
     second = blank_page(browser, server, errors)
     second.route("**/api/project/open",

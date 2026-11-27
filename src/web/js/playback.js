@@ -5,12 +5,14 @@
 // above 100% and fades are heard as exported.
 
 import {US, $, app, clamp, setStatus} from "./util.js";
-import {alphaAt, background, boxAt, clipStart, frameOf, isVideo, locate, outputSize, span,
-        state, total, visibleAt} from "./model.js";
+import {alphaAt, background, boxAt, clipStart, frameOf, isVideo, locate, markedRange, outputSize,
+        span, state, total, visibleAt} from "./model.js";
 import {overlayDrawing} from "./text.js";
 
 export let compositor = null;
-export const engine = {playing: false, current: -1, active: 0};
+// rate: preview speed (0.25-2). reverse: J shuttle speed backwards (0 when off).
+// loop: play the marked range over and over.
+export const engine = {playing: false, current: -1, active: 0, rate: 1, reverse: 0, loop: false};
 
 const slots = [];
 let loop = 0, lastTick = 0, lastClipDraw = null;
@@ -97,7 +99,7 @@ function prepare(slot, index, offset = 0) {
   const clip = state.clips[index];
   slot.index = index;
   if (!clip || !isVideo(clip)) return;
-  slot.el.playbackRate = clip.speed;
+  slot.el.playbackRate = clip.speed * engine.rate;
   const time = (clip.in + offset * clip.speed) / US;
   if (slot.source !== clip.source) {
     slot.source = clip.source;
@@ -149,9 +151,12 @@ export function seek(t) {
 }
 
 export function play() {
+  stopReverse();
   if (engine.playing || !state.clips.length) return;
   audioContext();
-  if (state.playhead >= total() - 10_000) state.playhead = 0;
+  const range = engine.loop ? markedRange() : null;
+  if (range && (state.playhead < range[0] || state.playhead >= range[1] - 10_000)) state.playhead = range[0];
+  else if (state.playhead >= total() - 10_000) state.playhead = 0;
   engine.playing = true;
   showFrame(state.playhead);
   const slot = slots[engine.active];
@@ -163,6 +168,7 @@ export function play() {
 }
 
 export function pause() {
+  stopReverse();
   engine.playing = false;
   for (const slot of slots) slot.el.pause();
   syncMedia();
@@ -187,8 +193,14 @@ function tick(now, token) {
       else if (slot.el.paused) slot.el.play().catch(() => {});
     }
   } else {
-    state.playhead = Math.min(start + length, state.playhead + Math.round((now - lastTick) * 1000));
+    state.playhead = Math.min(start + length, state.playhead + Math.round((now - lastTick) * 1000 * engine.rate));
     if (state.playhead >= start + length) advance();
+  }
+  const range = engine.loop ? markedRange() : null;
+  if (range && state.playhead >= range[1]) {  // Back to the start of the marked range.
+    for (const slot of slots) slot.el.pause();
+    state.playhead = range[0];
+    showFrame(range[0]);
   }
   lastTick = now;
   syncMedia();
@@ -211,10 +223,49 @@ function advance() {
     const other = slots[1 - engine.active];
     if (other.index !== engine.current || other.source !== next.source) prepare(other, engine.current);
     engine.active = other.number;
+    other.el.playbackRate = next.speed * engine.rate;
     if (ready(other)) other.el.play().catch(() => {});
   }
   if (isVideo(clip)) old.el.pause();
   prepareNext();
+}
+
+// Preview speed: the clips, sounds, and inserted videos all follow it.
+export function setRate(rate) {
+  engine.rate = rate;
+  const clip = state.clips[engine.current];
+  if (clip && isVideo(clip)) slots[engine.active].el.playbackRate = clip.speed * rate;
+  for (const audio of players.values()) audio.playbackRate = rate;
+  for (const media of pips.values()) media.playbackRate = rate;
+}
+
+// J shuttle: step backwards through the edit, drawing frames as seeks finish.
+let reverseLoop = 0;
+
+export function shuttleBack() {
+  if (engine.playing) pause();
+  engine.reverse = engine.reverse ? Math.min(engine.reverse * 2, 8) : 1;
+  const token = ++reverseLoop;
+  let last = performance.now();
+  const step = now => {
+    if (token !== reverseLoop || !engine.reverse) return;
+    const slot = slots[engine.active];
+    const clip = state.clips[engine.current];
+    if (!clip || !isVideo(clip) || ready(slot)) {
+      const t = Math.max(0, state.playhead - Math.round((now - last) * 1000 * engine.reverse));
+      last = now;
+      app.seek(t);
+      if (t === 0) { stopReverse(); app.renderControls(); return; }
+    }
+    requestAnimationFrame(step);
+  };
+  requestAnimationFrame(step);
+  app.renderControls();
+}
+
+export function stopReverse() {
+  engine.reverse = 0;
+  reverseLoop += 1;
 }
 
 // ---------- sounds and picture-in-picture videos ----------
@@ -244,7 +295,7 @@ export function syncMedia() {
   const t = state.playhead;
   const clip = state.clips[engine.current];
   for (const slot of slots) {
-    const on = clip && isVideo(clip) && slot === slots[engine.active] && !clip.muted;
+    const on = clip && isVideo(clip) && slot === slots[engine.active] && !clip.muted && !state.tracks.videoMuted;
     const offset = clip ? t - clipStart(engine.current) : 0;
     setGain(slot.el, on ? fadeGain(clip.volume, offset, span(clip), clip.audioFadeIn, clip.audioFadeOut) : 0);
   }
@@ -259,8 +310,9 @@ export function syncMedia() {
       players.set(sound.id, audio);
     }
     const offset = t - sound.start;
-    syncPlayer(audio, offset + sound.in, sound.in + sound.length,
-               fadeGain(sound.volume, offset, sound.length, sound.fadeIn, sound.fadeOut), 250_000);
+    audio.playbackRate = engine.rate;
+    const gain = state.tracks.soundsMuted ? 0 : fadeGain(sound.volume, offset, sound.length, sound.fadeIn, sound.fadeOut);
+    syncPlayer(audio, offset + sound.in, sound.in + sound.length, gain, 250_000);
     if (offset < 0) audio.pause();
   }
   for (const [id, media] of pips) {
@@ -275,8 +327,9 @@ export function syncMedia() {
     if (item.type !== "video") continue;
     const media = pipFor(item);
     const offset = t - item.start;
-    const visible = visibleAt(item, t);
+    const visible = visibleAt(item, t) && !state.tracks.effectsHidden;
     const gain = item.muted || !visible ? 0 : item.volume;
+    media.playbackRate = engine.rate;
     if (engine.playing && visible) {
       syncPlayer(media, item.in + offset, item.in + (item.end - item.start), gain, 150_000);
     } else {
@@ -364,6 +417,7 @@ function clipDraw(t) {
 
 function layersAt(t, width, height) {
   const layers = [];
+  if (state.tracks.effectsHidden) return layers;
   for (const item of state.overlays) {
     if (!visibleAt(item, t)) continue;
     const box = pixelBox(boxAt(item, t), width, height);

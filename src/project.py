@@ -68,8 +68,10 @@ def save_project(path, edit, sources, relative=True, **extra):
         return {**item, "source": key_of(item["source"])} if "source" in item else item
 
     lists = {name: [swap(item) for item in edit[name]] for name in ("clips", "overlays", "sounds")}
+    bin_keys = [key_of(source_id) for source_id in edit["bin"]]
     write_atomic(path, {"version": 3, **extra, "files": files, "canvas": edit["canvas"], **lists,
-                        "markers": edit["markers"], "subtitles": edit["subtitles"]})
+                        "markers": edit["markers"], "subtitles": edit["subtitles"],
+                        "tracks": edit["tracks"], "bin": bin_keys})
 
 
 def read_project(path):

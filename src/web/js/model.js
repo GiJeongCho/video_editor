@@ -14,6 +14,8 @@ export const TEXT_STYLE = {font: "", bold: true, italic: false, align: "center",
                            strokeWidth: 14, shadow: 0, box: "#000000", boxOpacity: 0, lineHeight: 1.2};
 export const SUBTITLE_STYLE = {font: "", size: 6, color: "#ffffff", outline: "#000000", outlineWidth: 3,
                                bold: true, box: "#000000", boxOpacity: 0, position: "bottom", margin: 6};
+export const TRACKS = {videoMuted: false, effectsHidden: false, captionsHidden: false, soundsMuted: false,
+                       effectsLocked: false, soundsLocked: false};
 
 const copy = value => JSON.parse(JSON.stringify(value));
 
@@ -22,7 +24,10 @@ export const state = {
   canvas: null,  // null follows the first clip; else {width, height, fps, background}
   clips: [], overlays: [], sounds: [], markers: [],
   subtitles: {style: copy(SUBTITLE_STYLE), items: []},
-  selection: null,  // {kind: "clip"|"overlay"|"sound"|"marker"|"caption", id}
+  tracks: copy(TRACKS),
+  bin: [],  // Source ids of every imported file, in import order.
+  selection: null,  // The item the properties panel shows: {kind: "clip"|"overlay"|"sound"|"marker"|"caption", id}
+  picked: [],  // Further selected items for group edits: [{kind, id}].
   playhead: 0,
   marks: {in: null, out: null},
   clipboard: null,
@@ -247,12 +252,15 @@ const history = {undo: [], redo: [], pending: null};
 
 export const snapshot = () => JSON.stringify({
   canvas: state.canvas, clips: state.clips, overlays: state.overlays, sounds: state.sounds,
-  markers: state.markers, subtitles: state.subtitles,
+  markers: state.markers, subtitles: state.subtitles, tracks: state.tracks, bin: state.bin,
 });
 
 function restore(text) {
   Object.assign(state, JSON.parse(text));
 }
+
+// Put the edit back as a snapshot had it (during a drag), without touching history.
+export const restoreSnapshot = restore;
 
 export function beginChange() { if (history.pending === null) history.pending = snapshot(); }
 
@@ -304,6 +312,8 @@ export function toEdit() {
     sounds: state.sounds.map(withoutId),
     markers: state.markers.map(withoutId),
     subtitles: {style: state.subtitles.style, items: state.subtitles.items.map(withoutId)},
+    tracks: state.tracks,
+    bin: state.bin,
   };
 }
 
@@ -316,6 +326,24 @@ export function loadEdit(edit, ids) {
   state.sounds = edit.sounds.map(withSource);
   state.markers = edit.markers.map(withSource);
   state.subtitles = {style: edit.subtitles.style, items: edit.subtitles.items.map(withSource)};
+  state.tracks = edit.tracks;
+  state.bin = edit.bin.map(key => ids[key]);
+  for (const item of [...state.clips, ...state.overlays, ...state.sounds]) {
+    if (item.source && !state.bin.includes(item.source)) state.bin.push(item.source);
+  }
 }
+
+// Every selected item: the one in the properties panel and any picked with it.
+export function allSelected() {
+  const items = [];
+  for (const pick of [state.selection, ...state.picked]) {
+    if (!pick) continue;
+    const item = find(pick.kind, pick.id);
+    if (item && !items.some(other => other.item === item)) items.push({kind: pick.kind, item});
+  }
+  return items;
+}
+
+export const isPicked = id => state.selection?.id === id || state.picked.some(pick => pick.id === id);
 
 export const EMPTY_SNAPSHOT = snapshot();

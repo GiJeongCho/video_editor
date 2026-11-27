@@ -12,6 +12,9 @@
     <h1><span class="brand" aria-hidden="true">▰</span> 영상 편집기</h1>
     <div class="actions">
       <span id="engine" class="muted">FFmpeg 확인 중</span>
+      <button id="undo" type="button" disabled title="Ctrl+Z">되돌리기</button>
+      <button id="redo" type="button" disabled title="Ctrl+Y">다시 실행</button>
+      <button id="help" type="button" title="단축키 (?)">단축키</button>
       <button id="open-project" type="button" disabled title="Ctrl+O">프로젝트 열기</button>
       <button id="save-project" type="button" disabled title="Ctrl+S">저장</button>
       <button id="save-as" type="button" disabled title="Ctrl+Shift+S">다른 이름으로 저장</button>
@@ -20,6 +23,10 @@
   </header>
   <main>
     <div class="workspace">
+      <aside class="panel resources-panel" aria-label="자료">
+        <div id="resource-tabs" class="tabs" role="tablist"></div>
+        <div id="resources" class="resources-body"></div>
+      </aside>
       <section class="panel preview" aria-labelledby="preview-title">
         <div class="panel-head"><h2 id="preview-title">미리보기</h2><span id="filename" class="muted"></span></div>
         <div id="viewer" class="viewer">
@@ -43,6 +50,7 @@
               <video id="video-b" playsinline preload="auto"></video>
             </div>
             <canvas id="view" class="view"></canvas>
+            <div id="guides" class="guides" hidden aria-hidden="true"><span class="safe-action"></span><span class="safe-title"></span></div>
             <div id="layer" class="layer"></div>
             <div id="timecode" class="timecode" aria-hidden="true"></div>
           </div>
@@ -50,11 +58,16 @@
         <div class="transport">
           <button id="play" type="button" disabled aria-label="재생">▶</button>
           <button id="time" type="button" class="time" title="눌러서 프레임 표시와 바꾸기"><span id="time-now">00:00.00</span><span id="time-total"> / 00:00.00</span></button>
-          <button id="show-timecode" type="button" class="active" aria-pressed="true" title="영상 위에 시간 표시">시간 표시</button>
           <form id="jump-form" class="jump"><input id="jump" type="text" placeholder="이동 (예: 1:23)" aria-label="이동할 시간"></form>
           <span class="spacer"></span>
-          <button id="undo" type="button" disabled title="Ctrl+Z">되돌리기</button>
-          <button id="redo" type="button" disabled title="Ctrl+Y">다시 실행</button>
+          <select id="preview-rate" aria-label="미리보기 속도" title="미리보기 속도">
+            <option value="0.25">0.25×</option><option value="0.5">0.5×</option><option value="1" selected>1×</option>
+            <option value="1.5">1.5×</option><option value="2">2×</option>
+          </select>
+          <button id="loop" type="button" aria-pressed="false" title="표시 구간 반복 재생">반복</button>
+          <button id="show-timecode" type="button" class="active" aria-pressed="true" title="영상 위에 시간 표시">시간</button>
+          <button id="show-guides" type="button" aria-pressed="false" title="안전 영역과 3분할 안내선">안내선</button>
+          <button id="fullscreen" type="button" title="전체 화면 (F)">전체 화면</button>
         </div>
       </section>
       <aside class="panel inspector">
@@ -76,6 +89,7 @@
           <button id="mark-in" type="button" disabled title="I">시작 표시</button>
           <button id="mark-out" type="button" disabled title="O">끝 표시</button>
           <button id="delete-range" type="button" disabled title="Shift+Delete">표시 구간 삭제</button>
+          <button id="add-marker" type="button" disabled title="M">마커</button>
         </div>
         <div class="group">
           <button id="add-mosaic" type="button" disabled>모자이크</button>
@@ -83,14 +97,20 @@
           <button id="add-text" type="button" disabled>텍스트</button>
           <button id="add-sound" type="button" disabled>효과음</button>
         </div>
+        <div class="group">
+          <button id="freeze" type="button" disabled title="재생 위치의 화면을 2초 동안 멈춰 보여 줍니다">정지 화면</button>
+          <button id="add-color" type="button" disabled title="단색 화면 (제목 배경 등)">단색 화면</button>
+          <button id="detach-audio" type="button" disabled title="클립의 소리를 소리 트랙으로 떼어 냅니다">오디오 분리</button>
+        </div>
         <div class="group zoom">
+          <button id="snap" type="button" class="active" aria-pressed="true" title="자석 (N)">자석</button>
           <button id="zoom-out" type="button" aria-label="축소">－</button>
           <button id="zoom-fit" type="button">맞춤</button>
           <button id="zoom-in" type="button" aria-label="확대">＋</button>
         </div>
       </div>
       <div class="timeline-body">
-        <div class="track-labels" aria-hidden="true">
+        <div class="track-labels">
           <div class="label ruler-label"></div>
           <div class="label" id="label-video">영상</div>
           <div class="label" id="label-effects">효과</div>
@@ -103,6 +123,8 @@
             <div id="lane-effects" class="lane"></div>
             <div id="lane-sounds" class="lane"></div>
             <div id="marked" class="marked" hidden></div>
+            <div id="insert-line" class="insert-line" hidden></div>
+            <div id="box-select" class="box-select" hidden></div>
             <div id="playhead" class="playhead"><span id="playhead-time" class="playhead-time"></span></div>
             <div id="hover-time" class="hover-time" hidden></div>
           </div>
@@ -112,5 +134,10 @@
     <p id="status" role="status"></p>
   </main>
   <aside id="jobs" class="jobs" aria-live="polite" hidden></aside>
+  <dialog id="help-dialog" class="help-dialog">
+    <h2>단축키</h2>
+    <div id="help-keys" class="keys"></div>
+    <form method="dialog"><button class="primary">닫기</button></form>
+  </dialog>
 </body>
 </html>

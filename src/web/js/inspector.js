@@ -1,11 +1,11 @@
 // The properties panel for the selected clip, overlay, or sound.
 
 import {US, $, app, button, clamp, clock, element, field} from "./util.js";
-import {MIN_ITEM, beginChange, endChange, find, retimeClip, selected, span, state,
-        total} from "./model.js";
+import {MIN_ITEM, allSelected, beginChange, endChange, find, isVideo, retimeClip, selected, span,
+        state, total} from "./model.js";
 import {textWidth} from "./text.js";
 
-export const actions = {};  // Filled by main.js: split, copy, cut, remove.
+export const actions = {};  // Filled by main.js: split, copy, cut, remove, freeze, detach, duplicate.
 
 // Apply an inspector edit to the selected item, live; one undo step per gesture.
 export function live(apply, finished) {
@@ -18,6 +18,7 @@ export function live(apply, finished) {
 
 function setTime(item, key, value) {
   const length = total();
+  if (key === "t") { item.t = Math.round(clamp(value, 0, length)); return; }
   if (key === "start" && state.selection.kind === "overlay") item.start = clamp(value, 0, item.end - MIN_ITEM);
   else if (key === "end") item.end = clamp(value, item.start + MIN_ITEM, length);
   else if (key === "start") item.start = clamp(value, 0, Math.max(0, length - MIN_ITEM));
@@ -37,6 +38,7 @@ function timeField(label, item, key) {
   const input = secondsInput(item[key], value => live(target => setTime(target, key, value), true));
   const now = button("현재", () => live(target => setTime(target, key, key === "length"
     ? state.playhead - target.start : state.playhead), true));
+  now.title = "재생 위치로";
   return field(label, input, now);
 }
 
@@ -131,7 +133,11 @@ function clipPanel(panel, item) {
   panel.append(durationField("페이드 인", item, "fadeIn", target => span(target)),
                durationField("페이드 아웃", item, "fadeOut", target => span(target)),
                element("div", {className: "buttons"}, button("분할", actions.split), button("복사", actions.copy),
-                       button("잘라내기", actions.cut), button("삭제", actions.remove, "danger")),
+                       button("잘라내기", actions.cut), button("복제", actions.duplicate),
+                       ...(isVideo(item) ? [button("정지 화면", actions.freeze)] : []),
+                       ...(isVideo(item) && state.sources[item.source].audio && !item.muted
+                         ? [button("오디오 분리", actions.detach)] : []),
+                       button("삭제", actions.remove, "danger")),
                element("p", {className: "hint", textContent: "페이드는 검은 화면에서 나타나거나 검은 화면으로 사라집니다. 다른 곳에 넣으려면 복사(또는 잘라내기)한 뒤 재생 위치를 옮기고 붙여넣기를 누르세요."}));
 }
 
@@ -189,9 +195,66 @@ function overlayPanel(panel, item) {
                element("p", {className: "hint", textContent: hint + " 나타나는 시간은 타임라인에서 막대를 끌어 바꿉니다."}));
 }
 
+// YouTube chapters: "0:00 Title" lines; YouTube needs the first at 0:00,
+// three or more, and each at least 10 seconds long.
+function chapterText() {
+  const markers = [...state.markers].sort((a, b) => a.t - b.t);
+  const label = t => {
+    const whole = Math.floor(t / US), hours = Math.floor(whole / 3600);
+    const rest = `${Math.floor(whole / 60) % 60}:${String(whole % 60).padStart(2, "0")}`;
+    return hours ? `${hours}:${rest.padStart(5, "0")}` : rest;
+  };
+  const lines = markers.map(marker => `${label(marker.t)} ${marker.name || "챕터"}`);
+  const problems = [];
+  if (!markers.length || markers[0].t >= US) problems.push("첫 챕터는 0:00에 있어야 합니다");
+  if (markers.length < 3) problems.push("챕터가 3개 이상이어야 합니다");
+  const ends = [...markers.slice(1).map(marker => marker.t), total()];
+  if (markers.some((marker, i) => ends[i] - marker.t < 10 * US)) problems.push("챕터마다 10초 이상이어야 합니다");
+  return {text: lines.join("\n"), problems};
+}
+
+function markerPanel(panel, item) {
+  $("inspector-title").textContent = "마커";
+  const name = element("input", {type: "text", value: item.name, maxLength: 100});
+  name.addEventListener("input", () => live(target => { target.name = name.value; }, false));
+  name.addEventListener("change", () => live(() => {}, true));
+  const colors = element("div", {className: "swatches"}, ...actions.markerColors.map(color => element("button", {
+    type: "button", className: "swatch" + (color === item.color ? " active" : ""), title: color,
+    style: `background:${color}`, onclick: () => live(target => { target.color = color; }, true)})));
+  const {text, problems} = chapterText();
+  const copyChapters = button("유튜브 챕터 복사", async () => {
+    try {
+      await navigator.clipboard.writeText(text);
+      app.setStatus("챕터 목록을 복사했습니다. 유튜브 설명란에 붙여 넣으세요." + (problems.length ? ` (주의: ${problems.join(", ")})` : ""));
+    } catch {
+      app.setStatus("클립보드에 쓸 수 없습니다. 아래 목록을 직접 복사하세요.");
+    }
+  });
+  panel.append(field("이름", name), field("색", colors), timeField("위치", item, "t"),
+               element("div", {className: "buttons"}, button("이 위치로", () => app.seek(item.t)),
+                       button("삭제", actions.remove, "danger")),
+               element("h3", {className: "subhead", textContent: "챕터 목록"}),
+               element("pre", {className: "chapters", textContent: text || "마커가 없습니다."}),
+               element("div", {className: "buttons"}, copyChapters),
+               element("p", {className: "hint", textContent: problems.length
+                 ? `유튜브 챕터 조건: ${problems.join(", ")}.` : "유튜브 챕터 조건을 모두 갖췄습니다."}));
+}
+
+function groupPanel(panel, items) {
+  $("inspector-title").textContent = `${items.length}개 선택`;
+  const counts = {};
+  const names = {clip: "클립", overlay: "효과", sound: "효과음", marker: "마커", caption: "자막"};
+  for (const {kind} of items) counts[kind] = (counts[kind] ?? 0) + 1;
+  panel.append(element("p", {className: "meta", textContent: Object.entries(counts)
+                 .map(([kind, count]) => `${names[kind]} ${count}개`).join(", ")}),
+               element("div", {className: "buttons"}, button("복사", actions.copy), button("잘라내기", actions.cut),
+                       button("복제", actions.duplicate), button("삭제", actions.remove, "danger")),
+               element("p", {className: "hint", textContent: "효과와 효과음은 함께 끌어 옮길 수 있습니다. Ctrl+클릭으로 더하거나 뺍니다."}));
+}
+
 export function renderInspector(force = false) {
   const panel = $("inspector");
-  const key = state.selection ? state.selection.kind + state.selection.id : "";
+  const key = state.selection ? state.selection.kind + state.selection.id + state.picked.length : "";
   if (!force && key === panel.dataset.key && panel.contains(document.activeElement)) return;
   panel.dataset.key = key;
   panel.replaceChildren();
@@ -202,8 +265,11 @@ export function renderInspector(force = false) {
       ? "타임라인이나 미리보기에서 항목을 고르면 여기서 바꿀 수 있습니다." : "영상을 열면 편집을 시작합니다."}), keyGuide());
     return;
   }
-  if (state.selection.kind === "clip") clipPanel(panel, item);
+  const items = allSelected();
+  if (items.length > 1) groupPanel(panel, items);
+  else if (state.selection.kind === "clip") clipPanel(panel, item);
   else if (state.selection.kind === "sound") soundPanel(panel, item);
+  else if (state.selection.kind === "marker") markerPanel(panel, item);
   else overlayPanel(panel, item);
 }
 
