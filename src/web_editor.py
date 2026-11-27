@@ -1,0 +1,411 @@
+"""Serve the local browser editor and render its timeline with FFmpeg.
+
+The server opens videos, sounds, and pictures by path, streams them to the
+page with HTTP range requests, and writes exports next to the first clip's
+source, so large recordings are never uploaded or held in browser memory.
+"""
+
+import argparse
+from datetime import datetime
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import itertools
+import json
+import mimetypes
+import os
+from pathlib import Path
+import re
+import secrets
+import shutil
+import socket
+import subprocess
+import sys
+import tempfile
+import threading
+from uuid import uuid4
+import webbrowser
+
+from media import ffmpeg_tool, inspect_media
+from project import autosave_summary, read_project, save_project
+from timeline import check_edit, check_project, render_project
+
+
+WEB = Path(__file__).resolve().parent / "web"
+ASSETS = {
+    "/": ("index.html", "text/html; charset=utf-8"),
+    "/style.css": ("style.css", "text/css; charset=utf-8"),
+    "/editor.js": ("editor.js", "text/javascript; charset=utf-8"),
+}
+CHUNK = 1024 * 1024
+MAX_REQUEST = 4 * 1024 * 1024
+MAX_PICTURE = 20 * 1024 * 1024
+PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
+RANGE = re.compile(r"bytes=(\d*)-(\d*)")
+KINDS = {
+    "video": ("영상", "*.mp4 *.m4v *.mov *.mkv *.webm *.avi *.ts"),
+    "audio": ("소리", "*.mp3 *.wav *.m4a *.aac *.ogg *.flac *.opus"),
+    "image": ("그림", "*.png *.jpg *.jpeg *.webp *.bmp"),
+    "project": ("프로젝트", "*.vedit"),
+}
+PUBLIC = ("kind", "duration", "width", "height", "frame", "audio")
+NO_DIALOG = "파일 선택 창을 열 수 없습니다. 파일 경로를 붙여 넣으세요."
+dialog_lock = threading.Lock()
+
+
+def data_folder():
+    """Per-user folder for the autosave: %LOCALAPPDATA%\\video-editor on Windows."""
+    base = os.environ.get("LOCALAPPDATA")
+    return Path(base) / "video-editor" if base else Path.home() / ".video-editor"
+
+
+def show_dialog(ask, **options):
+    """Run a native tkinter file dialog on this PC; return the path, or None if cancelled."""
+    try:
+        import tkinter
+        from tkinter import filedialog
+    except ImportError:
+        raise ValueError(NO_DIALOG) from None
+    with dialog_lock:  # Tk is used from request threads; show one dialog at a time.
+        try:
+            root = tkinter.Tk()
+        except tkinter.TclError:
+            raise ValueError(NO_DIALOG) from None
+        try:
+            root.withdraw()
+            root.attributes("-topmost", True)
+            path = getattr(filedialog, ask)(parent=root, **options)
+        finally:
+            root.destroy()
+    return path or None
+
+
+def choose_file(kind):
+    label, patterns = KINDS[kind]
+    return show_dialog("askopenfilename", title=f"{label} 파일 선택",
+                       filetypes=[(label, patterns), ("모든 파일", "*.*")])
+
+
+def choose_project_path(near):
+    """Ask where to save a project, starting beside the first video."""
+    options = {"initialdir": str(near.parent), "initialfile": f"{near.stem}.vedit"} if near else {}
+    return show_dialog("asksaveasfilename", title="프로젝트 저장", defaultextension=".vedit",
+                       filetypes=[KINDS["project"]], **options)
+
+
+def output_path(source):
+    """Return an unused '<name>-편집.mp4' path in the source's folder."""
+    for number in itertools.count(1):
+        suffix = f" ({number})" if number > 1 else ""
+        candidate = source.with_name(f"{source.stem}-편집{suffix}.mp4")
+        if not candidate.exists():
+            return candidate
+
+
+class EditorHandler(BaseHTTPRequestHandler):
+    def respond(self, status, content_type, size):
+        self.send_response(status)
+        self.send_header("Content-Type", content_type)
+        self.send_header("Content-Length", str(size))
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+
+    def send_json(self, status, data):
+        body = json.dumps(data, ensure_ascii=False).encode()
+        self.respond(status, "application/json; charset=utf-8", len(body))
+        self.wfile.write(body)
+
+    def message(self, status, message):
+        self.send_json(status, {"message": message})
+
+    def local_host(self):
+        # Rejects DNS-rebinding requests that reach 127.0.0.1 under another name.
+        return self.headers.get("Host") == f"127.0.0.1:{self.server.server_port}"
+
+    def do_GET(self):
+        if self.path == "/api/status":
+            try:
+                ffmpeg_tool("ffmpeg")
+                ffmpeg_tool("ffprobe")
+            except ValueError as error:
+                self.message(503, str(error))
+            else:
+                self.message(200, "FFmpeg 준비됨")
+            return
+        if self.path == "/api/autosave":
+            if not self.local_host():
+                self.send_error(403)
+                return
+            self.send_json(200, autosave_summary(self.server.autosave))
+            return
+        if self.path.startswith("/api/media/"):
+            if not self.local_host():
+                self.send_error(403)
+                return
+            source = self.server.sources.get(self.path.removeprefix("/api/media/"))
+            if source is None:
+                self.send_error(404)
+                return
+            try:
+                self.send_media(source["path"])
+            except ConnectionError:  # The browser drops media requests when it seeks.
+                pass
+            return
+        if self.path not in ASSETS:
+            self.send_error(404)
+            return
+        name, content_type = ASSETS[self.path]
+        body = (WEB / name).read_bytes()
+        self.respond(200, content_type, len(body))
+        self.wfile.write(body)
+
+    def send_media(self, path):
+        """Send the file, or the byte range the preview asked for so it can seek."""
+        size = path.stat().st_size
+        start, end, status = 0, size - 1, 200
+        match = RANGE.fullmatch(self.headers.get("Range", "").strip())
+        if match and any(match.groups()):
+            first, last = match.groups()
+            if first:
+                start = int(first)
+                end = min(int(last), size - 1) if last else size - 1
+            else:  # "bytes=-N" asks for the last N bytes.
+                start = max(size - int(last), 0)
+            if start > end:
+                self.send_response(416)
+                self.send_header("Content-Range", f"bytes */{size}")
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+                return
+            status = 206
+        self.send_response(status)
+        self.send_header("Content-Type",
+                         mimetypes.guess_type(path.name)[0] or "application/octet-stream")
+        self.send_header("Content-Length", str(end - start + 1))
+        self.send_header("Accept-Ranges", "bytes")
+        if status == 206:
+            self.send_header("Content-Range", f"bytes {start}-{end}/{size}")
+        self.end_headers()
+        with path.open("rb") as file:
+            file.seek(start)
+            remaining = end - start + 1
+            while remaining:
+                chunk = file.read(min(remaining, CHUNK))
+                if not chunk:
+                    break
+                self.wfile.write(chunk)
+                remaining -= len(chunk)
+
+    def do_POST(self):
+        routes = {"/api/browse": self.browse, "/api/open": self.open_source,
+                  "/api/picture": self.save_picture, "/api/export": self.export,
+                  "/api/project/open": self.open_project, "/api/project/save": self.save_project,
+                  "/api/autosave": self.autosave, "/api/autosave/restore": self.restore_autosave}
+        route = routes.get(self.path)
+        if route is None:
+            self.send_error(404)
+            return
+        if (not self.local_host()
+                or self.headers.get("Origin") != f"http://127.0.0.1:{self.server.server_port}"):
+            self.send_error(403)
+            return
+        try:
+            route()
+        except ConnectionError:
+            return
+        except subprocess.CalledProcessError:
+            self.message(422, "FFmpeg가 영상을 내보내지 못했습니다. 실행 창의 오류를 확인하세요.")
+        except (OSError, ValueError) as error:
+            self.message(422, str(error))
+
+    def read_body(self, limit):
+        size = int(self.headers.get("Content-Length") or 0)
+        if not 0 <= size <= limit:
+            raise ValueError("요청이 너무 큽니다.")
+        return self.rfile.read(size)
+
+    def read_json(self):
+        data = json.loads(self.read_body(MAX_REQUEST) or b"{}")
+        if not isinstance(data, dict):
+            raise ValueError("잘못된 요청입니다.")
+        return data
+
+    def register(self, path):
+        """Inspect a file and give the page an id for it."""
+        try:
+            info = inspect_media(path)
+        except subprocess.CalledProcessError:
+            raise ValueError(f"파일을 읽을 수 없습니다: {path.name}") from None
+        token = secrets.token_urlsafe(16)
+        self.server.sources[token] = {**info, "path": path}
+        return {"id": token, "name": path.name, "path": str(path),
+                **{key: info[key] for key in PUBLIC if key in info}}
+
+    def browse(self):
+        kind = self.read_json().get("kind", "video")
+        if kind not in KINDS:
+            raise ValueError("알 수 없는 파일 종류입니다.")
+        self.send_json(200, {"path": choose_file(kind)})
+
+    def open_source(self):
+        data = self.read_json()
+        value, kind = data.get("path"), data.get("kind")
+        if not isinstance(value, str) or not value.strip().strip('"'):
+            raise ValueError("파일 경로를 입력하세요.")
+        # Explorer's "Copy as path" wraps the path in quotes.
+        path = Path(value.strip().strip('"'))
+        if not path.is_absolute():
+            raise ValueError("C:\\로 시작하는 전체 경로를 입력하세요.")
+        if not path.is_file():
+            raise ValueError(f"파일을 찾을 수 없습니다: {path}")
+        opened = self.register(path.resolve())
+        if kind in KINDS and opened["kind"] != kind:
+            raise ValueError(f"{path.name}은(는) {KINDS[kind][0]} 파일이 아닙니다.")
+        self.send_json(200, opened)
+
+    def save_picture(self):
+        """Keep a PNG the page drew (a text caption) so the export can overlay it."""
+        body = self.read_body(MAX_PICTURE)
+        if not body.startswith(PNG_SIGNATURE):
+            raise ValueError("PNG 그림만 받을 수 있습니다.")
+        if self.server.pictures is None:
+            self.server.pictures = Path(tempfile.mkdtemp(prefix="video-editor-pictures-"))
+        path = self.server.pictures / f"{uuid4().hex}.png"
+        path.write_bytes(body)
+        self.send_json(200, self.register(path))
+
+    def export(self):
+        project = check_project(self.read_json().get("project"), self.server.sources)
+        output = output_path(project["clips"][0]["source"]["path"])
+        render_project(project, output)
+        self.send_json(200, {"path": str(output), "name": output.name})
+
+    def checked_edit(self, data):
+        return check_edit(data, {key: info["kind"] for key, info in self.server.sources.items()})
+
+    def given_path(self, value, what):
+        if not isinstance(value, str) or not value.strip().strip('"'):
+            raise ValueError(f"{what} 경로를 입력하세요.")
+        path = Path(value.strip().strip('"'))
+        if not path.is_absolute():
+            raise ValueError("C:\\로 시작하는 전체 경로를 입력하세요.")
+        return path
+
+    def save_project(self):
+        """Save the page's edit; with no path, ask where (Save As)."""
+        data = self.read_json()
+        edit = self.checked_edit(data.get("edit"))
+        if not edit["clips"]:
+            raise ValueError("저장할 영상이 없습니다.")
+        value = data.get("path")
+        if value is None:
+            value = choose_project_path(self.server.sources[edit["clips"][0]["source"]]["path"])
+            if value is None:
+                self.send_json(200, {"path": None})
+                return
+        path = self.given_path(value, "프로젝트")
+        if path.suffix.lower() != ".vedit":
+            path = path.with_name(path.name + ".vedit")
+        save_project(path, edit, self.server.sources)
+        self.send_json(200, {"path": str(path), "name": path.name})
+
+    def open_project(self):
+        """Open a project file; with no path, ask which one."""
+        value = self.read_json().get("path")
+        if value is None:
+            value = choose_file("project")
+            if value is None:
+                self.send_json(200, {"path": None})
+                return
+        path = self.given_path(value, "프로젝트")
+        if not path.is_file():
+            raise ValueError(f"프로젝트 파일을 찾을 수 없습니다: {path}")
+        path = path.resolve()
+        self.send_json(200, self.load(path, str(path)))
+
+    def load(self, project_file, reported_path):
+        """Open every file a project uses; list the ones that moved or changed kind."""
+        files, edit = read_project(project_file)
+        opened, missing = {}, []
+        for key, entry in files.items():
+            if entry["path"].is_file():
+                try:
+                    info = self.register(entry["path"])
+                except ValueError:
+                    info = None
+                if info is not None and info["kind"] == entry["kind"]:
+                    opened[key] = info
+                    continue
+            missing.append({"key": key, "kind": entry["kind"], "path": str(entry["path"]),
+                            "name": entry["path"].name, "duration": entry["duration"]})
+        name = Path(reported_path).name if reported_path else None
+        return {"path": reported_path, "name": name, "edit": edit, "files": opened, "missing": missing}
+
+    def autosave(self):
+        """Keep the latest edit so it can be restored after a crash or a closed tab."""
+        data = self.read_json()
+        if self.server.autosave is None:
+            self.send_json(200, {"saved": False})
+            return
+        edit = self.checked_edit(data.get("edit"))
+        project = data.get("project") if isinstance(data.get("project"), str) else None
+        self.server.autosave.parent.mkdir(parents=True, exist_ok=True)
+        save_project(self.server.autosave, edit, self.server.sources, relative=False,
+                     saved_at=datetime.now().isoformat(timespec="seconds"), project=project)
+        self.send_json(200, {"saved": True})
+
+    def restore_autosave(self):
+        self.read_json()
+        summary = autosave_summary(self.server.autosave)
+        if not summary["available"]:
+            raise ValueError("복구할 편집이 없습니다.")
+        self.send_json(200, self.load(self.server.autosave, summary["project"]))
+
+
+class EditorServer(ThreadingHTTPServer):
+    # HTTPServer sets SO_REUSEADDR, which on Windows lets a second editor bind the
+    # same port and receive requests meant for the first, so claim it exclusively.
+    allow_reuse_address = os.name != "nt"
+
+    def __init__(self, address, handler, autosave=None):
+        self.sources = {}  # Id -> inspected media with its path.
+        self.pictures = None  # Folder for captions drawn by the page, made on first use.
+        self.autosave = autosave  # Autosave file; None turns autosave off.
+        super().__init__(address, handler)
+
+    def server_bind(self):
+        if hasattr(socket, "SO_EXCLUSIVEADDRUSE"):
+            self.socket.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+        super().server_bind()
+
+    def server_close(self):
+        super().server_close()
+        if self.pictures is not None:
+            shutil.rmtree(self.pictures, ignore_errors=True)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--port", type=int, default=8765)
+    parser.add_argument("--no-browser", action="store_true")
+    args = parser.parse_args()
+    try:
+        server = EditorServer(("127.0.0.1", args.port), EditorHandler,
+                              autosave=data_folder() / "autosave.vedit")
+    except OSError as error:
+        print(f"{args.port}번 포트를 열 수 없습니다: {error}\n"
+              "이미 실행 중인 편집기 창을 닫거나 --port로 다른 포트를 지정하세요.",
+              file=sys.stderr)
+        return 1
+    with server:
+        url = f"http://127.0.0.1:{server.server_port}/"
+        print(f"Video Editor: {url}", flush=True)
+        if not args.no_browser:
+            webbrowser.open(url)
+        try:
+            server.serve_forever()
+        except KeyboardInterrupt:
+            pass
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

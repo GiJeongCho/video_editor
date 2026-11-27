@@ -1,0 +1,108 @@
+<!doctype html>
+<html lang="ko">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>영상 편집기</title>
+  <link rel="stylesheet" href="/style.css">
+  <script defer src="/editor.js"></script>
+</head>
+<body>
+  <header>
+    <h1><span class="brand" aria-hidden="true">▰</span> 영상 편집기</h1>
+    <div class="actions">
+      <span id="engine" class="muted">FFmpeg 확인 중</span>
+      <button id="open-project" type="button" disabled title="Ctrl+O">프로젝트 열기</button>
+      <button id="save-project" type="button" disabled title="Ctrl+S">저장</button>
+      <button id="save-as" type="button" disabled title="Ctrl+Shift+S">다른 이름으로 저장</button>
+      <button id="export" class="primary" disabled>MP4 내보내기</button>
+    </div>
+  </header>
+  <main>
+    <div class="workspace">
+      <section class="panel preview" aria-labelledby="preview-title">
+        <div class="panel-head"><h2 id="preview-title">미리보기</h2><span id="filename" class="muted"></span></div>
+        <div id="viewer" class="viewer">
+          <div id="empty">
+            <div class="play-icon" aria-hidden="true">▶</div>
+            <h3>편집할 영상을 여세요</h3>
+            <p>원본은 그대로 두고, 편집본은 첫 영상과 같은 폴더에 저장합니다.</p>
+            <button type="button" class="primary" id="open-video" disabled>파일 선택</button>
+            <form id="path-form" class="path-form">
+              <input id="path" type="text" placeholder="또는 파일 경로 붙여넣기" aria-label="영상 파일 경로" required>
+              <button id="open-path" disabled>열기</button>
+            </form>
+            <div class="start-actions">
+              <button type="button" id="open-project-empty" disabled>프로젝트 열기</button>
+              <button type="button" id="restore" hidden disabled>마지막 편집 복구</button>
+            </div>
+          </div>
+          <div id="stage" class="stage" hidden>
+            <video id="video" playsinline preload="auto"></video>
+            <div id="layer" class="layer"></div>
+          </div>
+        </div>
+        <div class="transport">
+          <button id="play" type="button" disabled aria-label="재생">▶</button>
+          <span id="time" class="time">00:00.00 / 00:00.00</span>
+          <form id="jump-form" class="jump"><input id="jump" type="text" placeholder="이동 (예: 1:23)" aria-label="이동할 시간"></form>
+          <span class="spacer"></span>
+          <button id="undo" type="button" disabled title="Ctrl+Z">되돌리기</button>
+          <button id="redo" type="button" disabled title="Ctrl+Y">다시 실행</button>
+        </div>
+      </section>
+      <aside class="panel inspector">
+        <div class="panel-head"><h2 id="inspector-title">속성</h2></div>
+        <div id="inspector" class="inspector-body"></div>
+      </aside>
+    </div>
+    <section class="panel timeline" aria-labelledby="timeline-title">
+      <div class="toolbar">
+        <h2 id="timeline-title" class="visually-hidden">타임라인</h2>
+        <div class="group">
+          <button id="add-video" type="button" disabled>영상 추가</button>
+          <button id="split" type="button" disabled title="S">분할</button>
+          <button id="delete" type="button" disabled title="Delete">삭제</button>
+          <button id="copy" type="button" disabled title="Ctrl+C">복사</button>
+          <button id="paste" type="button" disabled title="Ctrl+V">붙여넣기</button>
+        </div>
+        <div class="group">
+          <button id="mark-in" type="button" disabled title="I">시작 표시</button>
+          <button id="mark-out" type="button" disabled title="O">끝 표시</button>
+          <button id="delete-range" type="button" disabled title="Shift+Delete">표시 구간 삭제</button>
+        </div>
+        <div class="group">
+          <button id="add-mosaic" type="button" disabled>모자이크</button>
+          <button id="add-image" type="button" disabled>이미지</button>
+          <button id="add-text" type="button" disabled>텍스트</button>
+          <button id="add-sound" type="button" disabled>효과음</button>
+        </div>
+        <div class="group zoom">
+          <button id="zoom-out" type="button" aria-label="축소">－</button>
+          <button id="zoom-fit" type="button">맞춤</button>
+          <button id="zoom-in" type="button" aria-label="확대">＋</button>
+        </div>
+      </div>
+      <div class="timeline-body">
+        <div class="track-labels" aria-hidden="true">
+          <div class="label ruler-label"></div>
+          <div class="label" id="label-video">영상</div>
+          <div class="label" id="label-effects">효과</div>
+          <div class="label" id="label-sounds">소리</div>
+        </div>
+        <div id="tracks-scroll" class="tracks-scroll">
+          <div id="tracks-content" class="tracks-content">
+            <div id="ruler" class="ruler"></div>
+            <div id="lane-video" class="lane video-lane"></div>
+            <div id="lane-effects" class="lane"></div>
+            <div id="lane-sounds" class="lane"></div>
+            <div id="marked" class="marked" hidden></div>
+            <div id="playhead" class="playhead"></div>
+          </div>
+        </div>
+      </div>
+    </section>
+    <p id="status" role="status"></p>
+  </main>
+</body>
+</html>
