@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>영상 편집기</title>
   <link rel="stylesheet" href="/style.css">
-  <script defer src="/editor.js"></script>
+  <script type="module" src="/js/main.js"></script>
 </head>
 <body>
   <header>
@@ -38,7 +38,11 @@
             </div>
           </div>
           <div id="stage" class="stage" hidden>
-            <video id="video" playsinline preload="auto"></video>
+            <div id="decoders" class="decoders" aria-hidden="true">
+              <video id="video" playsinline preload="auto"></video>
+              <video id="video-b" playsinline preload="auto"></video>
+            </div>
+            <canvas id="view" class="view"></canvas>
             <div id="layer" class="layer"></div>
             <div id="timecode" class="timecode" aria-hidden="true"></div>
           </div>
@@ -107,5 +111,6 @@
     </section>
     <p id="status" role="status"></p>
   </main>
+  <aside id="jobs" class="jobs" aria-live="polite" hidden></aside>
 </body>
 </html>

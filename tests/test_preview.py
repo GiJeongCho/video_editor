@@ -1,8 +1,9 @@
 """The editor page in a real browser: playback, timeline edits, overlays, export.
 
 Bug 4: deleted ranges were skipped only on `timeupdate` (about every 250 ms),
-so the start of each deleted range played. Each skip may now leak at most one
-frame. Needs Playwright and an installed Chrome or Edge; skipped otherwise.
+so the start of each deleted range played. The preview now waits at the next
+clip in a second player, so no deleted frame is drawn. Needs Playwright and an
+installed Chrome or Edge; skipped otherwise.
 """
 
 import json
@@ -18,16 +19,7 @@ sync_api = pytest.importorskip("playwright.sync_api")
 # ticks; starts on those ticks would hide the old bug.
 CUTS = [(1.1, 1.6), (2.6, 3.1), (4.1, 4.6)]
 KEPT_FRAMES = 135  # 6 s at 30 fps minus three 0.5 s cuts.
-RECORD_FRAMES = """() => {
-    const video = document.getElementById("video");
-    window.presented = [];
-    const record = (now, frame) => {
-        window.presented.push(frame.mediaTime);
-        video.requestVideoFrameCallback(record);
-    };
-    video.requestVideoFrameCallback(record);
-    video.muted = true;
-}"""
+
 
 
 @pytest.fixture(scope="module")
@@ -72,6 +64,30 @@ def jump(page, seconds):
     page.press("#jump", "Enter")
 
 
+def settle(page):
+    """Wait until the preview shows the picture for the playhead."""
+    page.wait_for_function("window.__editor.settled()", timeout=10_000)
+
+
+def preview(page):
+    """The preview picture as RGB bytes at its drawn size: (width, height, bytes)."""
+    settle(page)
+    shot = page.evaluate("() => window.__editor.pixels(0, 0, 1, 1)")
+    return shot["width"], shot["height"], bytes(shot["rgb"])
+
+
+def region_difference(first, second, width, box):
+    """Mean absolute RGB difference of two frames over a pixel box (x, y, w, h)."""
+    x, y, w, h = box
+    total = count = 0
+    for row in range(y, y + h):
+        start = (row * width + x) * 3
+        for a, b in zip(first[start:start + w * 3], second[start:start + w * 3]):
+            total += abs(a - b)
+            count += 1
+    return total / count
+
+
 def clip_count(page):
     return page.locator("#lane-video .item").count()
 
@@ -88,15 +104,15 @@ def test_playback_skips_deleted_ranges_within_a_frame(editor, make_video):  # Bu
     assert page.inner_text("#time").endswith("00:04.50")
 
     jump(page, 0)
-    page.evaluate(RECORD_FRAMES)
+    settle(page)
+    page.evaluate("window.__editor.drawn.length = 0")
     page.click("#play")
     page.wait_for_function("document.getElementById('play').textContent === '▶'", timeout=30_000)
-    presented = page.evaluate("window.presented")
-    leaked = [time for time in presented
-              if any(start - 0.001 < time < end - 0.001 for start, end in CUTS)]
-    assert len(leaked) <= len(CUTS), f"frames shown inside deleted ranges: {leaked}"
-    # Skipping early must not hide kept frames; allow a few dropped by the browser.
-    assert len(presented) - len(leaked) >= KEPT_FRAMES - 5
+    shown = sorted({round(time, 4) for _, time in page.evaluate("window.__editor.drawn")})
+    leaked = [time for time in shown if any(start - 0.001 < time < end - 0.001 for start, end in CUTS)]
+    assert not leaked, f"frames drawn inside deleted ranges: {leaked}"
+    # Waiting at the next clip must not hide kept frames; allow a few dropped by the browser.
+    assert len(shown) >= KEPT_FRAMES - 5
 
 
 def test_split_delete_undo_and_redo(editor, make_video):
@@ -150,12 +166,16 @@ def test_mosaic_covers_the_part_drawn_on_the_preview(editor, make_video):
     assert placed["x"] == pytest.approx(stage["x"] + 0.4 * stage["width"], abs=2)
     assert placed["width"] == pytest.approx(0.2 * stage["width"], abs=2)
     assert placed["height"] == pytest.approx(0.3 * stage["height"], abs=2)
-    # The preview draws the covered picture into a few coarse, opaque blocks.
-    width, height, alpha = page.evaluate("""() => {
-        const canvas = document.querySelector("#layer .overlay canvas");
-        return [canvas.width, canvas.height, canvas.getContext("2d").getImageData(0, 0, 1, 1).data[3]];
-    }""")
-    assert abs(width - 13) <= 1 and abs(height - 11) <= 1 and alpha == 255  # 64x54 px in 5 px blocks.
+    # The preview draws the covered picture in coarse blocks: 64x54 px in 5 px blocks.
+    settle(page)
+    page.wait_for_function("() => window.__editor.lastFrame().layers.length === 1")
+    layer = page.evaluate("() => window.__editor.lastFrame().layers[0]")
+    assert (layer["type"], layer["cols"], layer["rows"]) == ("mosaic", 12, 10)
+    width, height, picture = preview(page)
+    x0, y0 = round(0.4 * width) + 2, round(0.35 * height) + 2
+    row = picture[(y0 * width + x0) * 3:(y0 * width + x0 + 40) * 3]
+    pixels = [tuple(row[i:i + 3]) for i in range(0, len(row), 3)]
+    assert sum(a == b for a, b in zip(pixels, pixels[1:])) >= 30  # Mostly equal neighbours.
     before = box.bounding_box()
     page.mouse.move(before["x"] + 10, before["y"] + 10)
     page.mouse.down()
@@ -187,6 +207,7 @@ def test_mosaic_click_places_a_square_round_option_and_escape(editor, make_video
     page.select_option("#inspector select[name=shape]", "ellipse")
     radius = page.locator("#layer .overlay").evaluate("element => getComputedStyle(element).borderTopLeftRadius")
     assert radius == "50%"
+    page.wait_for_function("() => window.__editor.lastFrame().layers[0]?.ellipse === true")
 
     page.click("#add-mosaic")  # A second part to cover.
     draw(page, 0.7, 0.1, 0.9, 0.3)
@@ -301,3 +322,37 @@ def test_text_caption_exports_from_the_page(editor, make_video, grab, tmp_path):
     caption_rows = range(146, 158)  # The caption box sits at y 144-160 of 180.
     assert changed(1.0, caption_rows) > 20
     assert changed(1.0, range(20, 60)) < 3
+
+
+def test_preview_matches_the_export(editor, make_video, make_picture, grab, tmp_path):
+    """The compositor draws what the export renders: clip, fade, mosaic, picture, caption."""
+    source = tmp_path / "clip.mp4"
+    shutil.copy(make_video("plain.mp4", 6, 6), source)
+    page = editor(source)
+    page.route("**/api/browse", lambda route: route.fulfill(json={"path": str(make_picture("red.png"))}))
+    page.select_option("#inspector select[name=fit]", "fill")
+    page.fill("#inspector .field:has-text('페이드 아웃') input", "1")
+    page.press("#inspector .field:has-text('페이드 아웃') input", "Enter")
+    jump(page, 1)
+    page.click("#add-mosaic")
+    draw(page, 0.05, 0.1, 0.35, 0.5)
+    page.click("#add-image")
+    page.wait_for_function("document.querySelectorAll('#lane-effects .item').length === 2")
+    page.click("#add-text")
+    page.wait_for_function("document.querySelectorAll('#lane-effects .item').length === 3")
+
+    shots = {}
+    for at in (1.5, 5.5):
+        jump(page, at)
+        shots[at] = preview(page)
+    page.click("#export")
+    wait_status(page, "저장했습니다")
+    output = tmp_path / "clip-편집.mp4"
+    width, height, _ = shots[1.5]
+    assert (width, height) == (320, 180)
+    regions = {"video": (200, 60, 100, 40), "mosaic": (20, 20, 90, 70),
+               "picture": (230, 10, 70, 60), "caption": (110, 146, 100, 12)}
+    for at, (_, _, shown) in shots.items():
+        exported = grab(output, at)
+        for name, box in regions.items():
+            assert region_difference(shown, exported, width, box) < 8, (at, name)  # Measured: below 6.

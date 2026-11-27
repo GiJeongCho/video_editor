@@ -1,32 +1,49 @@
-"""Timeline edits: validation of what the editor page sends, and MP4 rendering.
+"""Timeline edits: the edit format the editor page keeps, and its validation.
 
-An edit is three lists, with times in integer microseconds on the output
-timeline and boxes as fractions (0-1) of the output frame:
+Times are integer microsecond ticks on the output timeline; boxes are
+fractions (0-1) of the output frame. An edit holds:
 
-    clips     [{"source", "in", "out"}]                 video pieces played in order
-    overlays  [{"type": "mosaic", "start", "end", "x", "y", "w", "h",
-                "style": "pixel" | "blur", "strength": 1-100, "shape": "rect" | "ellipse"},
-               {"type": "image", "source", "start", "end", "x", "y", "w", "h"}]
-    sounds    [{"source", "start", "length", "volume": 0-2}]
+    canvas     None (follow the first clip) or {width, height, fps, background}
+    clips      pieces played in order: video pieces, pictures, or plain colour
+    overlays   mosaic, picture, text, shape, and picture-in-picture video boxes
+    sounds     sound effects and music
+    markers    named points on the timeline
+    subtitles  a caption track with one shared style
 
-The output keeps the first clip's picture size; other clips are scaled to fit
-inside it, like the preview does.
+check_edit validates and completes an edit (every field gets its default) for
+saving and opening. check_project then resolves the source ids against opened
+media and trims everything to what can be rendered (see render.py).
 """
 
+import copy
 import math
-import os
 import re
-import subprocess
-from uuid import uuid4
 
-from media import ffmpeg_tool, seconds
+from media import seconds
 
+
+REQUIRED = object()
+COLOR = re.compile(r"#[0-9a-fA-F]{6}")
+BAD_EDIT = "잘못된 편집 데이터입니다."
+BAD_TIME = "시간 값이 잘못됐습니다."
+OUTSIDE = "위치나 크기 값이 화면을 벗어납니다."
+UNKNOWN_FILE = "편집에 쓰인 파일을 찾을 수 없습니다. 파일을 다시 열어 주세요."
+WRONG_FILE = "여기에 쓸 수 없는 파일입니다."
 
 STYLES = ("pixel", "blur")
 SHAPES = ("rect", "ellipse")
-COLOR = re.compile(r"#[0-9a-fA-F]{6}")
-TEXT_LIMIT = 500
+FITS = ("fit", "fill", "blur")
+BLENDS = ("normal", "screen", "multiply", "overlay", "lighten", "darken")
+TRANSITIONS = ("fade", "fadeblack", "fadewhite", "wipeleft", "wiperight", "wipeup", "wipedown",
+               "slideleft", "slideright", "circleopen", "circleclose")
+PRESETS = ("none", "mono", "sepia", "vintage", "warm", "cool", "vivid", "cinematic", "faded")
+DRAWINGS = ("rect", "ellipse", "arrow", "line")
+TEXT_LIMIT = 2000
+MAX_ITEMS = 5000
+MAX_KEYS = 100
 
+
+# ---------- cuts (command-line projects) ----------
 
 def kept_ranges(cuts, duration, limit, frame):
     """Return the source ranges that remain after removing the cuts.
@@ -60,285 +77,363 @@ def parse_cuts(value):
     return value
 
 
-def _list(data, key):
-    value = data.get(key, [])
-    if not isinstance(value, list) or not all(isinstance(item, dict) for item in value):
-        raise ValueError("잘못된 편집 데이터입니다.")
-    return value
+# ---------- field checks ----------
+# Each check turns a JSON value into its stored form or raises ValueError with
+# a message for the user; `default` is used when the field is missing.
+
+def _check(test, default, message):
+    def check(value):
+        result = test(value)
+        if result is _INVALID:
+            raise ValueError(message)
+        return result
+    check.default = default
+    check.message = message
+    return check
 
 
-def _ticks(item, key):
-    value = item.get(key)
-    if type(value) is not int or value < 0:
-        raise ValueError("시간 값이 잘못됐습니다.")
-    return value
+_INVALID = object()
 
 
-def _fraction(item, key):
-    value = item.get(key)
-    if type(value) not in (int, float) or not math.isfinite(value) or not 0 <= value <= 1:
-        raise ValueError("위치나 크기 값이 화면을 벗어납니다.")
-    return float(value)
+def number(low, high, default=REQUIRED, message="설정 값이 잘못됐습니다."):
+    def test(value):
+        if (type(value) not in (int, float) or not math.isfinite(value)
+                or not low <= value <= high):
+            return _INVALID
+        return float(value)
+    return _check(test, float(default) if type(default) is int else default, message)
 
 
-def _source(item, sources, kind):
-    source = sources.get(item.get("source")) if isinstance(item.get("source"), str) else None
-    if source is None:
-        raise ValueError("파일을 다시 열어 주세요.")
-    if source["kind"] != kind:
-        raise ValueError(f"{source['path'].name}은(는) 여기에 쓸 수 없는 파일입니다.")
-    return source
+def integer(low, high, default=REQUIRED, message="설정 값이 잘못됐습니다."):
+    return _check(lambda value: value if type(value) is int and low <= value <= high else _INVALID,
+                  default, message)
 
 
-def _span(item):
-    start, end = _ticks(item, "start"), _ticks(item, "end")
-    if start >= end:
+def ticks(default=REQUIRED, message=BAD_TIME):
+    return _check(lambda value: value if type(value) is int and value >= 0 else _INVALID,
+                  default, message)
+
+
+def fraction(default=REQUIRED):
+    return number(0, 1, default, OUTSIDE)
+
+
+def flag(default=False):
+    return _check(lambda value: value if type(value) is bool else _INVALID, default,
+                  "설정 값이 잘못됐습니다.")
+
+
+def choice(options, default=REQUIRED, message="설정 값이 잘못됐습니다."):
+    return _check(lambda value: value if value in options else _INVALID, default, message)
+
+
+def color(default=REQUIRED, message="색 값이 잘못됐습니다."):
+    return _check(lambda value: value.lower() if isinstance(value, str) and COLOR.fullmatch(value)
+                  else _INVALID, default, message)
+
+
+def text(limit, default="", message=None):
+    message = message or f"글자는 {limit}자까지 쓸 수 있습니다."
+    return _check(lambda value: value if isinstance(value, str) and len(value) <= limit
+                  else _INVALID, default, message)
+
+
+def record(spec, default=REQUIRED):
+    """A nested object; with default None it may be left out or null."""
+    def check(value):
+        return fields(value, spec)
+    check.default = default
+    check.message = BAD_EDIT
+    return check
+
+
+def listing(item_check, limit=MAX_ITEMS, default=()):
+    def check(value):
+        if not isinstance(value, list) or len(value) > limit:
+            raise ValueError(BAD_EDIT)
+        return [item_check(item) for item in value]
+    check.default = list(default)
+    check.message = BAD_EDIT
+    return check
+
+
+def fields(item, spec):
+    """Check every field of `spec` in `item`; unknown fields are dropped."""
+    if not isinstance(item, dict):
+        raise ValueError(BAD_EDIT)
+    result = {}
+    for key, check in spec.items():
+        value = item.get(key)
+        if value is None:
+            if check.default is REQUIRED:
+                raise ValueError(check.message)
+            result[key] = copy.deepcopy(check.default)
+        else:
+            result[key] = check(value)
+    return result
+
+
+def source_ref(kinds, allowed):
+    """A source id that must name an opened file of one of the `allowed` kinds."""
+    def check(value):
+        if not isinstance(value, str) or value not in kinds:
+            raise ValueError(UNKNOWN_FILE)
+        if kinds[value] not in allowed:
+            raise ValueError(WRONG_FILE)
+        return value
+    check.default = REQUIRED
+    check.message = UNKNOWN_FILE
+    return check
+
+
+# ---------- the edit ----------
+
+GRADE = {
+    "exposure": number(-100, 100, 0), "contrast": number(-100, 100, 0),
+    "saturation": number(-100, 100, 0), "temperature": number(-100, 100, 0),
+    "tint": number(-100, 100, 0), "highlights": number(-100, 100, 0),
+    "shadows": number(-100, 100, 0), "vignette": number(0, 100, 0),
+    "sharpen": number(0, 100, 0), "preset": choice(PRESETS, "none"),
+}
+CROP = {key: number(0, 0.9, 0.0) for key in ("l", "t", "r", "b")}
+TRANSFORM = {
+    "crop": record(CROP, {key: 0.0 for key in CROP}),
+    "flipH": flag(), "flipV": flag(), "rotate": choice((0, 90, 180, 270), 0),
+    "zoom": number(1, 5, 1.0), "panX": number(-1, 1, 0.0), "panY": number(-1, 1, 0.0),
+}
+VIEW = {"zoom": number(1, 5, 1.0), "x": number(-1, 1, 0.0), "y": number(-1, 1, 0.0)}
+KEY = {"t": ticks(), "x": number(-1, 2), "y": number(-1, 2), "w": number(0.005, 3),
+       "h": number(0.005, 3)}
+TEXT_STYLE = {
+    "font": text(80, ""), "bold": flag(True), "italic": flag(False),
+    "align": choice(("left", "center", "right"), "center"),
+    "stroke": color("#000000"), "strokeWidth": number(0, 40, 14),
+    "shadow": number(0, 100, 0), "box": color("#000000"), "boxOpacity": number(0, 1, 0.0),
+    "lineHeight": number(0.8, 3, 1.2),
+}
+SUBTITLE_STYLE = {
+    "font": text(80, ""), "size": number(2, 20, 6.0), "color": color("#ffffff"),
+    "outline": color("#000000"), "outlineWidth": number(0, 10, 3.0), "bold": flag(True),
+    "box": color("#000000"), "boxOpacity": number(0, 1, 0.0),
+    "position": choice(("bottom", "middle", "top"), "bottom"), "margin": number(0, 40, 6.0),
+}
+
+
+def clip_spec(kinds, kind):
+    spec = {
+        "kind": choice(("video", "image", "color"), "video"),
+        "in": ticks(), "out": ticks(),
+        "fadeIn": ticks(0), "fadeOut": ticks(0),
+        "fit": choice(FITS, "fit"),
+        "grade": record(GRADE, fields({}, GRADE)),
+        "transform": record(TRANSFORM, fields({}, TRANSFORM)),
+        "transition": record({"type": choice(TRANSITIONS, "fade"),
+                              "duration": ticks(500_000)}, None),
+    }
+    if kind == "video":
+        spec.update(source=source_ref(kinds, ("video",)), speed=number(0.1, 8, 1.0),
+                    volume=number(0, 2, 1.0), muted=flag(), audioFadeIn=ticks(0),
+                    audioFadeOut=ticks(0), denoise=number(0, 100, 0))
+    elif kind == "image":
+        spec.update(source=source_ref(kinds, ("image",)),
+                    kenBurns=record({"from": record(VIEW), "to": record(VIEW)}, None))
+    else:
+        spec.update(color=color("#000000"))
+    return spec
+
+
+def check_clip(item, kinds):
+    if not isinstance(item, dict):
+        raise ValueError(BAD_EDIT)
+    kind = item.get("kind", "video")
+    if kind not in ("video", "image", "color"):
+        raise ValueError("알 수 없는 클립입니다.")
+    clip = fields(item, clip_spec(kinds, kind))
+    if clip["in"] >= clip["out"]:
+        raise ValueError("클립 범위가 잘못됐습니다.")
+    if kind != "video" and clip["in"] != 0:
+        raise ValueError("클립 범위가 잘못됐습니다.")
+    crop = clip["transform"]["crop"]
+    if crop["l"] + crop["r"] > 0.9 or crop["t"] + crop["b"] > 0.9:
+        raise ValueError("자르는 영역이 너무 큽니다.")
+    return clip
+
+
+def overlay_spec(kinds, kind):
+    spec = {
+        "type": choice((kind,)), "start": ticks(), "end": ticks(),
+        **{key: fraction() for key in ("x", "y", "w", "h")},
+        "opacity": number(0, 1, 1.0), "fadeIn": ticks(0), "fadeOut": ticks(0),
+        "blend": choice(BLENDS, "normal"), "keys": listing(record(KEY), MAX_KEYS),
+    }
+    if kind == "mosaic":
+        spec.update(style=choice(STYLES, message="모자이크 방식이 잘못됐습니다."),
+                    strength=integer(1, 100, message="모자이크 강도는 1~100이어야 합니다."),
+                    shape=choice(SHAPES, "rect", "모자이크 모양이 잘못됐습니다."))
+    elif kind == "image":
+        spec.update(source=source_ref(kinds, ("image",)))
+    elif kind == "text":
+        spec.update(text=text(TEXT_LIMIT, REQUIRED, f"텍스트는 {TEXT_LIMIT}자까지 쓸 수 있습니다."),
+                    color=color(REQUIRED, "텍스트 색이 잘못됐습니다."), **TEXT_STYLE,
+                    typewriter=flag())
+    elif kind == "shape":
+        spec.update(shape=choice(DRAWINGS, "rect"), color=color("#ffdd00"),
+                    fill=flag(), thickness=number(1, 50, 6))
+    else:
+        spec.update(source=source_ref(kinds, ("video",)), **{"in": ticks(0)},
+                    volume=number(0, 2, 1.0), muted=flag(),
+                    chroma=record({"color": color("#00ff00"), "similarity": number(1, 100, 30),
+                                   "blend": number(0, 100, 10)}, None))
+    return spec
+
+
+OVERLAY_TYPES = ("mosaic", "image", "text", "shape", "video")
+
+
+def check_overlay(item, kinds):
+    if not isinstance(item, dict):
+        raise ValueError(BAD_EDIT)
+    kind = item.get("type")
+    if kind not in OVERLAY_TYPES:
+        raise ValueError("알 수 없는 효과입니다.")
+    overlay = fields(item, overlay_spec(kinds, kind))
+    if overlay["start"] >= overlay["end"]:
         raise ValueError("효과의 끝이 시작보다 앞에 있습니다.")
-    return start, end
+    overlay["keys"].sort(key=lambda key: key["t"])
+    return overlay
+
+
+def sound_spec(kinds):
+    return {"source": source_ref(kinds, ("audio", "video")), "in": ticks(0), "start": ticks(),
+            "length": ticks(), "volume": number(0, 2, REQUIRED, "효과음 크기는 0~200%여야 합니다."),
+            "fadeIn": ticks(0), "fadeOut": ticks(0), "duck": flag()}
+
+
+def check_sound(item, kinds):
+    sound = fields(item, sound_spec(kinds))
+    if sound["length"] == 0:
+        raise ValueError("효과음 길이가 0입니다.")
+    return sound
+
+
+MARKER = {"t": ticks(), "name": text(100), "color": color("#ffcc00")}
+CANVAS = {"width": integer(16, 8192, message="화면 크기가 잘못됐습니다."),
+          "height": integer(16, 8192, message="화면 크기가 잘못됐습니다."),
+          "fps": number(1, 240, REQUIRED, "프레임 레이트가 잘못됐습니다."),
+          "background": color("#000000")}
+SUBTITLE = {"start": ticks(), "end": ticks(), "text": text(500)}
 
 
 def check_edit(data, kinds):
     """Validate an edit as the page keeps it, for saving or after opening a file.
 
-    `kinds` maps every source id the edit may use to its kind. Unlike
-    check_project, nothing is clipped or dropped, and text captions are kept as
-    text. Returns a copy holding only the known fields.
+    `kinds` maps every source id the edit may use to its kind. Nothing is
+    clipped or dropped, and text stays text. Returns a complete copy: every
+    field is present, with its default when the edit left it out.
     """
     if not isinstance(data, dict):
-        raise ValueError("잘못된 편집 데이터입니다.")
+        raise ValueError(BAD_EDIT)
 
-    def source(item, kind):
-        if kinds.get(item.get("source")) != kind:
-            raise ValueError("편집에 쓰인 파일을 찾을 수 없습니다. 파일을 다시 열어 주세요.")
-        return item["source"]
+    def items(key, check, limit=MAX_ITEMS):
+        value = data.get(key, [])
+        if not isinstance(value, list) or len(value) > limit:
+            raise ValueError(BAD_EDIT)
+        return [check(item) for item in value]
 
-    clips = []
-    for item in _list(data, "clips"):
-        start, end = _ticks(item, "in"), _ticks(item, "out")
-        if start >= end:
-            raise ValueError("클립 범위가 잘못됐습니다.")
-        clips.append({"source": source(item, "video"), "in": start, "out": end})
-    overlays = []
-    for item in _list(data, "overlays"):
-        start, end = _span(item)
-        overlay = {"type": item.get("type"), "start": start, "end": end,
-                   **{key: _fraction(item, key) for key in ("x", "y", "w", "h")}}
-        if overlay["type"] == "mosaic":
-            strength, shape = item.get("strength"), item.get("shape", "rect")
-            if (item.get("style") not in STYLES or shape not in SHAPES
-                    or type(strength) is not int or not 1 <= strength <= 100):
-                raise ValueError("모자이크 설정이 잘못됐습니다.")
-            overlay.update(style=item["style"], strength=strength, shape=shape)
-        elif overlay["type"] == "image":
-            overlay["source"] = source(item, "image")
-        elif overlay["type"] == "text":
-            text, color = item.get("text"), item.get("color")
-            if not isinstance(text, str) or len(text) > TEXT_LIMIT:
-                raise ValueError(f"텍스트는 {TEXT_LIMIT}자까지 쓸 수 있습니다.")
-            if not isinstance(color, str) or not COLOR.fullmatch(color):
-                raise ValueError("텍스트 색이 잘못됐습니다.")
-            overlay.update(text=text, color=color.lower())
-        else:
-            raise ValueError("알 수 없는 효과입니다.")
-        overlays.append(overlay)
-    sounds = []
-    for item in _list(data, "sounds"):
-        start, length, volume = _ticks(item, "start"), _ticks(item, "length"), item.get("volume")
-        if length == 0 or type(volume) not in (int, float) or not 0 <= volume <= 2:
-            raise ValueError("효과음 설정이 잘못됐습니다.")
-        sounds.append({"source": source(item, "audio"), "start": start, "length": length,
-                       "volume": float(volume)})
-    return {"clips": clips, "overlays": overlays, "sounds": sounds}
+    canvas = data.get("canvas")
+    subtitles = data.get("subtitles") or {}
+    if not isinstance(subtitles, dict):
+        raise ValueError(BAD_EDIT)
+    edit = {
+        "canvas": None if canvas is None else fields(canvas, CANVAS),
+        "clips": items("clips", lambda item: check_clip(item, kinds)),
+        "overlays": items("overlays", lambda item: check_overlay(item, kinds)),
+        "sounds": items("sounds", lambda item: check_sound(item, kinds)),
+        "markers": items("markers", lambda item: fields(item, MARKER), 1000),
+        "subtitles": {
+            "style": fields(subtitles.get("style") or {}, SUBTITLE_STYLE),
+            "items": [fields(item, SUBTITLE) for item in _list(subtitles.get("items", []))],
+        },
+    }
+    for item in edit["subtitles"]["items"]:
+        if item["start"] >= item["end"]:
+            raise ValueError("자막의 끝이 시작보다 앞에 있습니다.")
+    return edit
+
+
+def _list(value):
+    if not isinstance(value, list) or len(value) > MAX_ITEMS:
+        raise ValueError(BAD_EDIT)
+    return value
+
+
+# ---------- what an export renders ----------
+
+def span(clip):
+    """A clip's length on the timeline: its source range played at its speed.
+
+    Rounded half up like the page's Math.round, from the same double division.
+    """
+    return math.floor((clip["out"] - clip["in"]) / clip.get("speed", 1.0) + 0.5)
 
 
 def check_project(data, sources):
-    """Validate an edit from the editor page and resolve its source ids.
+    """Validate an edit for export and resolve its source ids.
 
     `sources` maps ids to inspected media (see media.inspect_media) plus "path".
-    Clips may end at the container length but stop with the video; pieces
-    shorter than one frame are dropped, and overlays and sounds are cut to the
-    length of the edit.
+    Video clips may end at the container length but stop with the video;
+    pieces shorter than one frame are dropped. Overlays, captions, and sounds
+    are cut to the length of the edit. Text must arrive drawn as a picture.
     """
-    if not isinstance(data, dict):
-        raise ValueError("잘못된 편집 데이터입니다.")
+    edit = check_edit(data, {key: info["kind"] for key, info in sources.items()})
     clips = []
-    for item in _list(data, "clips"):
-        source = _source(item, sources, "video")
-        start, end = _ticks(item, "in"), _ticks(item, "out")
-        if not start < end <= source["limit"]:
-            raise ValueError("클립 범위가 원본 영상을 벗어납니다.")
-        end = min(end, source["duration"])
-        if end - start >= source["frame"]:
-            clips.append({"source": source, "in": start, "out": end})
+    for clip in edit["clips"]:
+        if clip["kind"] == "video":
+            source = sources[clip["source"]]
+            if clip["out"] > source["limit"]:
+                raise ValueError("클립 범위가 원본 영상을 벗어납니다.")
+            clip["out"] = min(clip["out"], source["duration"])
+            if clip["out"] - clip["in"] < source["frame"]:
+                continue
+        if "source" in clip:
+            clip["source"] = sources[clip["source"]]
+        clips.append(clip)
     if not clips:
         raise ValueError("내보낼 영상이 없습니다.")
-    total = sum(clip["out"] - clip["in"] for clip in clips)
+    total = sum(span(clip) for clip in clips)
 
     overlays = []
-    for item in _list(data, "overlays"):
-        start, end = _span(item)
-        end = min(end, total)
-        box = {key: _fraction(item, key) for key in ("x", "y", "w", "h")}
-        if box["w"] == 0 or box["h"] == 0:
+    for item in edit["overlays"]:
+        if item["type"] in ("text", "shape"):
+            raise ValueError("글자와 도형은 그림으로 바꿔 보내야 합니다.")
+        if item["w"] == 0 or item["h"] == 0:
             raise ValueError("효과의 크기가 0입니다.")
-        overlay = {"type": item.get("type"), "start": start, "end": end, **box}
-        if overlay["type"] == "mosaic":
-            if item.get("style") not in STYLES:
-                raise ValueError("모자이크 방식이 잘못됐습니다.")
-            if item.get("shape", "rect") not in SHAPES:
-                raise ValueError("모자이크 모양이 잘못됐습니다.")
-            strength = item.get("strength")
-            if type(strength) is not int or not 1 <= strength <= 100:
-                raise ValueError("모자이크 강도는 1~100이어야 합니다.")
-            overlay.update(style=item["style"], strength=strength, shape=item.get("shape", "rect"))
-        elif overlay["type"] == "image":
-            overlay["source"] = _source(item, sources, "image")
-        else:
-            raise ValueError("알 수 없는 효과입니다.")
-        if start < end:
-            overlays.append(overlay)
+        item["end"] = min(item["end"], total)
+        if "source" in item:
+            item["source"] = sources[item["source"]]
+            if item["type"] == "video":
+                item["end"] = min(item["end"],
+                                  item["start"] + item["source"]["duration"] - item["in"])
+        if item["start"] < item["end"]:
+            overlays.append(item)
 
     sounds = []
-    for item in _list(data, "sounds"):
-        source = _source(item, sources, "audio")
-        start, length = _ticks(item, "start"), _ticks(item, "length")
-        volume = item.get("volume")
-        if type(volume) not in (int, float) or not 0 <= volume <= 2:
-            raise ValueError("효과음 크기는 0~200%여야 합니다.")
-        length = min(length, source["duration"], total - start) if start < total else 0
-        if length > 0:
-            sounds.append({"source": source, "start": start, "length": length,
-                           "volume": float(volume)})
-    return {"clips": clips, "overlays": overlays, "sounds": sounds}
-
-
-def output_size(project):
-    """The first clip's shown size, made even because H.264 needs even sides."""
-    first = project["clips"][0]["source"]
-    return max(2, first["width"] // 2 * 2), max(2, first["height"] // 2 * 2)
-
-
-def pixel_box(item, width, height):
-    """Convert a fractional box to even pixel coordinates inside the frame."""
-    x = min(round(item["x"] * width / 2) * 2, width - 2)
-    y = min(round(item["y"] * height / 2) * 2, height - 2)
-    w = min(max(2, round(item["w"] * width / 2) * 2), width - x)
-    h = min(max(2, round(item["h"] * height / 2) * 2), height - y)
-    return x, y, w, h
-
-
-def mosaic_unit(height, strength):
-    """Pixel block size (and twice the blur sigma) for a mosaic strength."""
-    return height * strength / 2000
-
-
-def build_graph(project):
-    """Return FFmpeg input arguments, the filter graph, and its output labels.
-
-    Each clip is its own input with an accurate seek (-ss/-t), so clips can be
-    reordered or repeated without FFmpeg buffering the frames in between.
-    """
-    clips, overlays, sounds = project["clips"], project["overlays"], project["sounds"]
-    width, height = output_size(project)
-    has_audio = bool(sounds) or any(clip["source"]["audio"] for clip in clips)
-    inputs, filters, segments = [], [], []
-
-    for k, clip in enumerate(clips):
-        source, length = clip["source"], seconds(clip["out"] - clip["in"])
-        inputs.append(["-ss", seconds(clip["in"]), "-t", length, "-i", str(source["path"])])
-        chain = f"[{k}:{source['video_index']}]setpts=PTS-STARTPTS"
-        if (source["width"], source["height"]) != (width, height):
-            chain += (f",scale={width}:{height}:force_original_aspect_ratio=decrease,"
-                      f"pad={width}:{height}:(ow-iw)/2:(oh-ih)/2,setsar=1")
-        filters.append(f"{chain}[v{k}]")
-        segments.append(f"[v{k}]")
-        if has_audio:
-            if source["audio"]:
-                filters.append(f"[{k}:{source['audio_index']}]aresample=async=1:first_pts=0,"
-                               f"apad=whole_dur={length},atrim=duration={length}[a{k}]")
-            else:
-                filters.append(f"anullsrc=channel_layout=stereo:sample_rate=48000,"
-                               f"atrim=duration={length}[a{k}]")
-            segments.append(f"[a{k}]")
-    filters.append(f"{''.join(segments)}concat=n={len(clips)}:v=1:a={int(has_audio)}[base]"
-                   + ("[abase]" if has_audio else ""))
-
-    video_label, next_input = "base", len(clips)
-    for i, item in enumerate(overlays):
-        x, y, w, h = pixel_box(item, width, height)
-        when = f"enable='between(t,{seconds(item['start'])},{seconds(item['end'])})'"
-        if item["type"] == "mosaic":
-            unit = mosaic_unit(height, item["strength"])
-            if item["style"] == "pixel":
-                # Pixelate in RGB: YUV 4:2:0 would size colour blocks twice the
-                # brightness blocks and leave light and dark seams.
-                block = max(2, math.floor(unit + 0.5))  # Half up, like the preview's Math.round.
-                effect = (f"format=rgb24,scale={max(1, w // block)}:{max(1, h // block)}:flags=area,"
-                          f"scale={w}:{h}:flags=neighbor")
-            else:
-                effect = f"gblur=sigma={max(1.0, unit / 2):.2f}"
-            if item.get("shape") == "ellipse":
-                # Clear the corners outside the inscribed ellipse; geq runs only
-                # while the mosaic is on screen.
-                effect += (",format=gbrap,geq=r='r(X,Y)':g='g(X,Y)':b='b(X,Y)'"
-                           f":a='255*lte(pow(2*X/W-1,2)+pow(2*Y/H-1,2),1)':{when}")
-            filters.append(f"[{video_label}]split=2[m{i}base][m{i}src]")
-            filters.append(f"[m{i}src]crop={w}:{h}:{x}:{y},{effect}[m{i}fx]")
-            filters.append(f"[m{i}base][m{i}fx]overlay={x}:{y}:{when}[o{i}]")
+    for sound in edit["sounds"]:
+        source = sources[sound["source"]]
+        if source["kind"] == "video" and not source["audio"]:
+            raise ValueError("소리가 없는 영상입니다.")
+        if sound["start"] < total:
+            sound["length"] = min(sound["length"], source["duration"] - sound["in"],
+                                  total - sound["start"])
         else:
-            source = item["source"]
-            inputs.append(["-i", str(source["path"])])
-            filters.append(f"[{next_input}:{source['video_index']}]scale={w}:{h},format=rgba[img{i}]")
-            filters.append(f"[{video_label}][img{i}]overlay={x}:{y}:{when}[o{i}]")
-            next_input += 1
-        video_label = f"o{i}"
+            sound["length"] = 0
+        if sound["length"] > 0:
+            sounds.append({**sound, "source": source})
 
-    audio_label = "abase" if has_audio else None
-    if sounds:
-        mix = ["[abase]"]
-        for j, sound in enumerate(sounds):
-            source = sound["source"]
-            inputs.append(["-i", str(source["path"])])
-            delay = round(sound["start"] / 1000)
-            filters.append(f"[{next_input}:{source['audio_index']}]"
-                           f"atrim=duration={seconds(sound['length'])},asetpts=PTS-STARTPTS,"
-                           f"volume={sound['volume']:.3f},adelay=delays={delay}:all=1[s{j}]")
-            mix.append(f"[s{j}]")
-            next_input += 1
-        filters.append(f"{''.join(mix)}amix=inputs={len(mix)}:duration=first:"
-                       f"dropout_transition=0:normalize=0[aout]")
-        audio_label = "aout"
-    return inputs, ";\n".join(filters), video_label, audio_label
-
-
-def render_project(project, output):
-    """Render a checked project to `output`, which must be a new MP4 file."""
-    if output.suffix.lower() != ".mp4":
-        raise ValueError("Output must end in .mp4.")
-    if output.exists():
-        raise FileExistsError(f"Output already exists: {output}")
-    inputs, graph, video_label, audio_label = build_graph(project)
-    folder = output.parent / f".video-editor-{uuid4().hex}"
-    folder.mkdir()
-    graph_file = folder / "filters.txt"
-    temp_output = folder / "render.mp4"
-    try:
-        graph_file.write_text(graph, encoding="utf-8")
-        command = [ffmpeg_tool("ffmpeg"), "-hide_banner", "-loglevel", "warning", "-stats",
-                   "-nostdin"]
-        for arguments in inputs:
-            command.extend(arguments)
-        command += ["-/filter_complex", str(graph_file), "-map", f"[{video_label}]",
-                    "-c:v", "libx264", "-preset", "fast", "-crf", "18", "-fps_mode", "vfr",
-                    "-map_metadata", "-1", "-map_chapters", "-1"]
-        if audio_label:
-            command += ["-map", f"[{audio_label}]", "-c:a", "aac", "-b:a", "192k"]
-        subprocess.run([*command, "-movflags", "+faststart", str(temp_output)], check=True)
-        if os.name == "nt":
-            temp_output.rename(output)  # Windows refuses to overwrite an existing target.
-        else:
-            os.link(temp_output, output)
-    finally:
-        temp_output.unlink(missing_ok=True)
-        graph_file.unlink(missing_ok=True)
-        folder.rmdir()
+    captions = [{**item, "end": min(item["end"], total)} for item in edit["subtitles"]["items"]
+                if item["start"] < total and item["text"].strip()]
+    markers = sorted((marker for marker in edit["markers"] if marker["t"] < total),
+                     key=lambda marker: marker["t"])
+    return {"canvas": edit["canvas"], "clips": clips, "overlays": overlays, "sounds": sounds,
+            "markers": markers, "subtitles": {"style": edit["subtitles"]["style"], "items": captions},
+            "total": total}

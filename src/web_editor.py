@@ -24,17 +24,17 @@ import threading
 from uuid import uuid4
 import webbrowser
 
+from jobs import Jobs
 from media import ffmpeg_tool, inspect_media
 from project import autosave_summary, read_project, save_project
-from timeline import check_edit, check_project, render_project
+from render import render_project
+from timeline import check_edit, check_project
 
 
 WEB = Path(__file__).resolve().parent / "web"
-ASSETS = {
-    "/": ("index.html", "text/html; charset=utf-8"),
-    "/style.css": ("style.css", "text/css; charset=utf-8"),
-    "/editor.js": ("editor.js", "text/javascript; charset=utf-8"),
-}
+ASSET_TYPES = {".html": "text/html; charset=utf-8", ".css": "text/css; charset=utf-8",
+               ".js": "text/javascript; charset=utf-8"}
+ASSET_PATH = re.compile(r"/(?:[a-z0-9-]+/)*[a-z0-9-]+\.(?:html|css|js)")
 CHUNK = 1024 * 1024
 MAX_REQUEST = 4 * 1024 * 1024
 MAX_PICTURE = 20 * 1024 * 1024
@@ -91,13 +91,26 @@ def choose_project_path(near):
                        filetypes=[KINDS["project"]], **options)
 
 
-def output_path(source):
-    """Return an unused '<name>-편집.mp4' path in the source's folder."""
+def output_path(source, taken=()):
+    """Return an unused '<name>-편집.mp4' path in the source's folder.
+
+    `taken` holds paths that running exports will create.
+    """
     for number in itertools.count(1):
         suffix = f" ({number})" if number > 1 else ""
         candidate = source.with_name(f"{source.stem}-편집{suffix}.mp4")
-        if not candidate.exists():
+        if not candidate.exists() and candidate not in taken:
             return candidate
+
+
+def asset(path):
+    """The editor page file for a URL path, or None; only files under web/ are served."""
+    if path == "/":
+        path = "/index.html"
+    if not ASSET_PATH.fullmatch(path):
+        return None
+    file = (WEB / path.lstrip("/")).resolve()
+    return file if file.is_relative_to(WEB) and file.is_file() else None
 
 
 class EditorHandler(BaseHTTPRequestHandler):
@@ -136,6 +149,19 @@ class EditorHandler(BaseHTTPRequestHandler):
                 return
             self.send_json(200, autosave_summary(self.server.autosave))
             return
+        if self.path == "/api/jobs" or self.path.startswith("/api/jobs/"):
+            if not self.local_host():
+                self.send_error(403)
+                return
+            if self.path == "/api/jobs":
+                self.send_json(200, {"jobs": self.server.jobs.listing()})
+                return
+            job = self.server.jobs.get(self.path.removeprefix("/api/jobs/"))
+            if job is None:
+                self.send_error(404)
+                return
+            self.send_json(200, job.public())
+            return
         if self.path.startswith("/api/media/"):
             if not self.local_host():
                 self.send_error(403)
@@ -149,12 +175,16 @@ class EditorHandler(BaseHTTPRequestHandler):
             except ConnectionError:  # The browser drops media requests when it seeks.
                 pass
             return
-        if self.path not in ASSETS:
+        if self.path == "/favicon.ico":
+            self.send_response(204)
+            self.end_headers()
+            return
+        file = asset(self.path)
+        if file is None:
             self.send_error(404)
             return
-        name, content_type = ASSETS[self.path]
-        body = (WEB / name).read_bytes()
-        self.respond(200, content_type, len(body))
+        body = file.read_bytes()
+        self.respond(200, ASSET_TYPES[file.suffix], len(body))
         self.wfile.write(body)
 
     def send_media(self, path):
@@ -198,8 +228,12 @@ class EditorHandler(BaseHTTPRequestHandler):
         routes = {"/api/browse": self.browse, "/api/open": self.open_source,
                   "/api/picture": self.save_picture, "/api/export": self.export,
                   "/api/project/open": self.open_project, "/api/project/save": self.save_project,
-                  "/api/autosave": self.autosave, "/api/autosave/restore": self.restore_autosave}
+                  "/api/autosave": self.autosave, "/api/autosave/restore": self.restore_autosave,
+                  "/api/reveal": self.reveal}
         route = routes.get(self.path)
+        cancel = re.fullmatch(r"/api/jobs/([\w-]+)/cancel", self.path)
+        if cancel:
+            route = lambda: self.cancel_job(cancel.group(1))  # noqa: E731
         if route is None:
             self.send_error(404)
             return
@@ -212,7 +246,7 @@ class EditorHandler(BaseHTTPRequestHandler):
         except ConnectionError:
             return
         except subprocess.CalledProcessError:
-            self.message(422, "FFmpeg가 영상을 내보내지 못했습니다. 실행 창의 오류를 확인하세요.")
+            self.message(422, "FFmpeg가 파일을 처리하지 못했습니다. 실행 창의 오류를 확인하세요.")
         except (OSError, ValueError) as error:
             self.message(422, str(error))
 
@@ -273,10 +307,47 @@ class EditorHandler(BaseHTTPRequestHandler):
         self.send_json(200, self.register(path))
 
     def export(self):
+        """Start rendering the page's edit; the page follows the job until it ends."""
         project = check_project(self.read_json().get("project"), self.server.sources)
-        output = output_path(project["clips"][0]["source"]["path"])
-        render_project(project, output)
-        self.send_json(200, {"path": str(output), "name": output.name})
+        first = next((clip["source"]["path"] for clip in project["clips"] if "source" in clip),
+                     None)
+        if first is None:
+            raise ValueError("단색 클립만으로는 저장할 폴더를 정할 수 없습니다. 영상이나 사진을 넣어 주세요.")
+        taken = self.server.exports
+        with self.server.lock:
+            output = output_path(first, taken)
+            taken.add(output)
+
+        def work(job):
+            try:
+                render_project(project, output, job)
+            finally:
+                taken.discard(output)
+            return {"path": str(output), "name": output.name}
+
+        job = self.server.jobs.submit("export", f"{output.name} 내보내기", work)
+        self.send_json(200, job.public())
+
+    def cancel_job(self, job_id):
+        self.read_json()
+        job = self.server.jobs.cancel(job_id)
+        if job is None:
+            raise ValueError("작업을 찾을 수 없습니다.")
+        self.send_json(200, job.public())
+
+    def reveal(self):
+        """Show a finished export in Explorer (only paths this server wrote)."""
+        job = self.server.jobs.get(str(self.read_json().get("job")))
+        if job is None or job.state != "done" or not (job.result or {}).get("path"):
+            raise ValueError("열 수 있는 결과 파일이 없습니다.")
+        path = Path(job.result["path"])
+        if not path.exists():
+            raise ValueError(f"파일을 찾을 수 없습니다: {path}")
+        if os.name == "nt":
+            subprocess.Popen(["explorer", "/select,", str(path)])
+        else:
+            webbrowser.open(path.parent.as_uri())
+        self.send_json(200, {"shown": True})
 
     def checked_edit(self, data):
         return check_edit(data, {key: info["kind"] for key, info in self.server.sources.items()})
@@ -369,6 +440,9 @@ class EditorServer(ThreadingHTTPServer):
         self.sources = {}  # Id -> inspected media with its path.
         self.pictures = None  # Folder for captions drawn by the page, made on first use.
         self.autosave = autosave  # Autosave file; None turns autosave off.
+        self.jobs = Jobs()
+        self.exports = set()  # Output paths of exports still rendering.
+        self.lock = threading.Lock()
         super().__init__(address, handler)
 
     def server_bind(self):
@@ -378,6 +452,7 @@ class EditorServer(ThreadingHTTPServer):
 
     def server_close(self):
         super().server_close()
+        self.jobs.close()
         if self.pictures is not None:
             shutil.rmtree(self.pictures, ignore_errors=True)
 

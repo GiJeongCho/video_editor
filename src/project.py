@@ -1,16 +1,18 @@
 """Project files (.vedit): saving and opening edits, and the editor's autosave.
 
-Version 2 holds a web-editor edit. Each file it uses is listed once, with a
+Version 3 holds a web-editor edit. Each file it uses is listed once, with a
 path relative to the project file when possible, so a folder holding the
 project and its sources can move as a whole:
 
-    {"version": 2,
+    {"version": 3,
      "files": {"f1": {"path": "clip.mp4", "kind": "video", "duration": 6000000}},
-     "clips": [{"source": "f1", "in": 0, "out": 6000000}],
-     "overlays": [...], "sounds": [...]}
+     "canvas": null,
+     "clips": [{"source": "f1", "in": 0, "out": 6000000, ...}],
+     "overlays": [...], "sounds": [...], "markers": [...], "subtitles": {...}}
 
-Clips, overlays, and sounds follow timeline.check_edit, with "source" naming a
-key of "files". Version 1 files from the command-line editor
+The edit follows timeline.check_edit, with "source" naming a key of "files".
+Version 2 is the same without canvas, markers, and subtitles; fields it lacks
+take their defaults. Version 1 files from the command-line editor
 ({"version": 1, "source", "cuts_us"}) open as one clip per kept range.
 """
 
@@ -66,7 +68,8 @@ def save_project(path, edit, sources, relative=True, **extra):
         return {**item, "source": key_of(item["source"])} if "source" in item else item
 
     lists = {name: [swap(item) for item in edit[name]] for name in ("clips", "overlays", "sounds")}
-    write_atomic(path, {"version": 2, **extra, "files": files, **lists})
+    write_atomic(path, {"version": 3, **extra, "files": files, "canvas": edit["canvas"], **lists,
+                        "markers": edit["markers"], "subtitles": edit["subtitles"]})
 
 
 def read_project(path):
@@ -79,7 +82,7 @@ def read_project(path):
         data = json.loads(path.read_text(encoding="utf-8"))
     except ValueError:  # Not UTF-8 or not JSON.
         raise ValueError(f"프로젝트 파일이 아닙니다: {path.name}") from None
-    if not isinstance(data, dict) or data.get("version") not in (1, 2):
+    if not isinstance(data, dict) or data.get("version") not in (1, 2, 3):
         raise ValueError(f"지원하지 않는 프로젝트 파일입니다: {path.name}")
     if data["version"] == 1:
         return _read_version_1(data, path)
@@ -109,14 +112,14 @@ def _read_version_1(data, path):
     ranges = kept_ranges(parse_cuts(data.get("cuts_us")), info["duration"], info["limit"], info["frame"])
     files = {"f1": {"path": source, "kind": "video", "duration": info["duration"]}}
     clips = [{"source": "f1", "in": start, "out": end} for start, end in ranges]
-    return files, {"clips": clips, "overlays": [], "sounds": []}
+    return files, check_edit({"clips": clips}, {"f1": "video"})
 
 
 def autosave_summary(path):
     """Describe the last autosave if it holds any video, else {"available": False}."""
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
-        if data.get("version") == 2 and isinstance(data.get("clips"), list) and data["clips"]:
+        if data.get("version") in (2, 3) and isinstance(data.get("clips"), list) and data["clips"]:
             project = data.get("project")
             return {"available": True, "saved_at": str(data.get("saved_at", "")),
                     "project": project if isinstance(project, str) else None}

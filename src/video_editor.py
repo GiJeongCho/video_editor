@@ -8,8 +8,10 @@ import subprocess
 import sys
 
 from media import TIMEBASE, inspect_media, seconds
+from jobs import FFmpegError
 from project import read_project
-from timeline import check_project, kept_ranges, parse_cuts, render_project
+from render import render_project
+from timeline import check_project, kept_ranges, parse_cuts
 
 
 def timestamp(value):
@@ -66,15 +68,15 @@ def render(source, cuts, output):
     """Render `source` without the cut ranges to `output`, which must be a new MP4 file."""
     info = video_info(source)
     ranges = kept_ranges(cuts, info["duration"], info["limit"], info["frame"])
-    clips = [{"source": info, "in": start, "out": end} for start, end in ranges]
-    render_project({"clips": clips, "overlays": [], "sounds": []}, output)
+    clips = [{"source": "s", "in": start, "out": end} for start, end in ranges]
+    render_project(check_project({"clips": clips}, {"s": {**info, "path": source}}), output)
 
 
 def export_project(args):
-    """Export a project made here (version 1) or saved by the web editor (version 2)."""
+    """Export a project made here (version 1) or saved by the web editor (versions 2-3)."""
     files, edit = read_project(args.project.resolve(strict=True))
-    if any(overlay["type"] == "text" for overlay in edit["overlays"]):
-        raise ValueError("텍스트가 들어 있는 프로젝트는 웹 편집기에서 내보내세요.")
+    if any(overlay["type"] in ("text", "shape") for overlay in edit["overlays"]):
+        raise ValueError("텍스트나 도형이 들어 있는 프로젝트는 웹 편집기에서 내보내세요.")
     sources = {}
     for key, entry in files.items():
         if not entry["path"].is_file():
@@ -114,7 +116,7 @@ def main():
         print(error.stderr.strip() if error.stderr else f"FFmpeg exited with code {error.returncode}.",
               file=sys.stderr)
         return 1
-    except (OSError, ValueError) as error:
+    except (FFmpegError, OSError, ValueError) as error:
         print(f"Error: {error}", file=sys.stderr)
         return 1
     except KeyboardInterrupt:

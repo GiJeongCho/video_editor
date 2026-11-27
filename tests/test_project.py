@@ -29,20 +29,27 @@ EDIT = {
 
 def test_check_edit_keeps_known_fields_and_text():
     checked = check_edit({**EDIT, "extra": 1, "clips": [{**EDIT["clips"][0], "id": "n1"}]}, KINDS)
-    assert checked["clips"] == [{"source": "v", "in": 0, "out": 2 * S}]
+    clip = checked["clips"][0]
+    assert (clip["source"], clip["in"], clip["out"]) == ("v", 0, 2 * S) and "id" not in clip
+    assert "extra" not in checked
+    assert (clip["kind"], clip["speed"], clip["volume"], clip["fit"], clip["transition"]) == (
+        "video", 1.0, 1.0, "fit", None)  # Fields the edit left out get their defaults.
     assert checked["overlays"][2]["text"] == "안녕 \"자막\"" and checked["overlays"][2]["color"] == "#ffcc00"
     assert checked["sounds"][0]["volume"] == 1.5
 
 
 @pytest.mark.parametrize("change, message", [
-    (lambda e: e["clips"][0].update(source="i"), "찾을 수 없습니다"),
+    (lambda e: e["clips"][0].update(source="i"), "쓸 수 없는 파일"),
     (lambda e: e["clips"][0].update(out=0), "클립 범위"),
-    (lambda e: e["overlays"][0].update(strength=0), "모자이크 설정"),
+    (lambda e: e["clips"][0].update(speed=9), "설정 값"),
+    (lambda e: e["clips"][0].update(transition={"type": "spin"}), "설정 값"),
+    (lambda e: e["overlays"][0].update(strength=0), "모자이크 강도"),
     (lambda e: e["overlays"][1].update(source="gone"), "찾을 수 없습니다"),
     (lambda e: e["overlays"][2].update(color="red"), "텍스트 색"),
-    (lambda e: e["overlays"][2].update(text="가" * 501), "500자"),
+    (lambda e: e["overlays"][2].update(text="가" * 2001), "2000자"),
     (lambda e: e["overlays"][2].update(end=0), "끝이 시작보다"),
-    (lambda e: e["sounds"][0].update(length=0), "효과음 설정"),
+    (lambda e: e["sounds"][0].update(length=0), "효과음 길이"),
+    (lambda e: e.update(canvas={"width": 1920, "height": 0, "fps": 30}), "화면 크기"),
 ])
 def test_check_edit_rejects_bad_items(change, message):
     edit = json.loads(json.dumps(EDIT))
@@ -83,7 +90,8 @@ def test_project_folder_can_move_as_a_whole(tmp_path):
     assert files["f1"]["path"] == (tmp_path / "moved" / "media" / "clip.mp4").resolve()
     assert all(entry["path"].is_file() for entry in files.values())
     assert edit["overlays"][2]["text"] == "안녕 \"자막\""
-    assert edit["sounds"] == [{"source": "f3", "start": 1_500_000, "length": 500_000, "volume": 1.5}]
+    assert [(sound["source"], sound["start"], sound["length"], sound["volume"])
+            for sound in edit["sounds"]] == [("f3", 1_500_000, 500_000, 1.5)]
 
 
 def test_missing_files_still_open_for_relinking(tmp_path):
@@ -102,6 +110,18 @@ def test_unreadable_projects_are_rejected(tmp_path):
         path.write_text(content, encoding="utf-8")
         with pytest.raises(ValueError, match=message):
             read_project(path)
+
+
+def test_version_2_projects_open_with_defaults(tmp_path):
+    path = tmp_path / "v2.vedit"
+    path.write_text(json.dumps({
+        "version": 2, "files": {"f1": {"path": "clip.mp4", "kind": "video", "duration": 6 * S}},
+        "clips": [{"source": "f1", "in": 0, "out": 2 * S}],
+        "overlays": [{"type": "mosaic", "start": 0, "end": S, "style": "pixel", "strength": 50, **BOX}],
+        "sounds": []}), encoding="utf-8")
+    _, edit = read_project(path)
+    assert edit["canvas"] is None and edit["markers"] == [] and edit["subtitles"]["items"] == []
+    assert edit["clips"][0]["speed"] == 1.0 and edit["overlays"][0]["shape"] == "rect"
 
 
 def test_version_1_projects_open_as_kept_clips(make_video, tmp_path):
@@ -123,7 +143,7 @@ def test_autosave_summary(tmp_path):
                  saved_at="2026-11-26T14:05:00", project="C:\\work\\편집.vedit")
     assert autosave_summary(path) == {"available": True, "saved_at": "2026-11-26T14:05:00",
                                       "project": "C:\\work\\편집.vedit"}
-    save_project(path, {"clips": [], "overlays": [], "sounds": []}, sources, relative=False)
+    save_project(path, check_edit({}, {}), sources, relative=False)
     assert autosave_summary(path) == {"available": False}
 
 

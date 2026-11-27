@@ -105,10 +105,12 @@ def inspect_media(path):
             "width": width, "height": height, "frame": frame_ticks(video),
             "rate": video.get("avg_frame_rate", "?"), "video_index": video["index"],
             "audio": audio is not None, "audio_index": audio["index"] if audio else None,
+            "channels": audio.get("channels", 2) if audio else 0,
         }
     if audio is not None:
         duration = duration_ticks(audio.get("duration")) or container
         if not duration:
             raise ValueError("Cannot determine the audio duration.")
-        return {"kind": "audio", "duration": duration, "audio_index": audio["index"]}
+        return {"kind": "audio", "duration": duration, "audio_index": audio["index"],
+                "channels": audio.get("channels", 2)}
     raise ValueError(f"영상, 소리, 그림 파일이 아닙니다: {Path(path).name}")

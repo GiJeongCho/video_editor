@@ -1,0 +1,321 @@
+// The edit and its operations. Field names and defaults follow
+// src/timeline.py (check_edit); the server completes anything left out.
+
+import {US, app, clamp} from "./util.js";
+
+export const MIN_ITEM = 100_000;  // Shortest overlay or sound the timeline lets you drag to.
+export const STILL_FRAME = 33_334;  // Step for pictures and colour clips (30 fps).
+
+export const GRADE = {exposure: 0, contrast: 0, saturation: 0, temperature: 0, tint: 0,
+                      highlights: 0, shadows: 0, vignette: 0, sharpen: 0, preset: "none"};
+export const TRANSFORM = {crop: {l: 0, t: 0, r: 0, b: 0}, flipH: false, flipV: false, rotate: 0,
+                          zoom: 1, panX: 0, panY: 0};
+export const TEXT_STYLE = {font: "", bold: true, italic: false, align: "center", stroke: "#000000",
+                           strokeWidth: 14, shadow: 0, box: "#000000", boxOpacity: 0, lineHeight: 1.2};
+export const SUBTITLE_STYLE = {font: "", size: 6, color: "#ffffff", outline: "#000000", outlineWidth: 3,
+                               bold: true, box: "#000000", boxOpacity: 0, position: "bottom", margin: 6};
+
+const copy = value => JSON.parse(JSON.stringify(value));
+
+export const state = {
+  sources: {},  // id -> {id, name, path, kind, duration, width, height, frame, audio, ...}
+  canvas: null,  // null follows the first clip; else {width, height, fps, background}
+  clips: [], overlays: [], sounds: [], markers: [],
+  subtitles: {style: copy(SUBTITLE_STYLE), items: []},
+  selection: null,  // {kind: "clip"|"overlay"|"sound"|"marker"|"caption", id}
+  playhead: 0,
+  marks: {in: null, out: null},
+  clipboard: null,
+  projectPath: null,
+};
+
+let nextId = 1;
+export const newId = () => "n" + nextId++;
+
+// ---------- new items, with every field ----------
+
+export function newClip(kind, fields) {
+  const clip = {id: newId(), kind, in: 0, out: 0, fadeIn: 0, fadeOut: 0, fit: "fit",
+                grade: copy(GRADE), transform: copy(TRANSFORM), transition: null};
+  if (kind === "video") {
+    Object.assign(clip, {source: null, speed: 1, volume: 1, muted: false, audioFadeIn: 0,
+                         audioFadeOut: 0, denoise: 0});
+  } else if (kind === "image") {
+    Object.assign(clip, {source: null, kenBurns: null});
+  } else {
+    clip.color = "#000000";
+  }
+  return Object.assign(clip, fields);
+}
+
+export function newOverlay(type, fields) {
+  const item = {id: newId(), type, start: 0, end: 0, x: 0, y: 0, w: 0.2, h: 0.2, opacity: 1,
+                fadeIn: 0, fadeOut: 0, blend: "normal", keys: []};
+  if (type === "mosaic") Object.assign(item, {style: "pixel", strength: 50, shape: "rect"});
+  else if (type === "text") Object.assign(item, {text: "", color: "#ffffff", ...copy(TEXT_STYLE), typewriter: false});
+  else if (type === "shape") Object.assign(item, {shape: "rect", color: "#ffdd00", fill: false, thickness: 6});
+  else if (type === "video") Object.assign(item, {source: null, in: 0, volume: 1, muted: false, chroma: null});
+  else item.source = null;
+  return Object.assign(item, fields);
+}
+
+export function newSound(fields) {
+  return {id: newId(), source: null, in: 0, start: 0, length: 0, volume: 1, fadeIn: 0, fadeOut: 0,
+          duck: false, ...fields};
+}
+
+// ---------- time ----------
+
+export const isVideo = clip => clip.kind === "video";
+
+// A clip's length on the timeline; rounds like timeline.span on the server.
+export function span(clip) {
+  return isVideo(clip) ? Math.floor((clip.out - clip.in) / clip.speed + 0.5) : clip.out - clip.in;
+}
+
+export function frameOf(clip) {
+  return isVideo(clip) ? state.sources[clip.source].frame : STILL_FRAME;
+}
+
+export function total() { return state.clips.reduce((sum, clip) => sum + span(clip), 0); }
+
+export function clipStart(index) {
+  let start = 0;
+  for (let i = 0; i < index; i++) start += span(state.clips[i]);
+  return start;
+}
+
+// The clip showing at timeline time t: {index, start}; the last clip holds the end.
+export function locate(t) {
+  let start = 0;
+  const clips = state.clips;
+  for (let index = 0; index < clips.length; index++) {
+    const end = start + span(clips[index]);
+    if (t < end || index === clips.length - 1) return {index, start};
+    start = end;
+  }
+  return null;
+}
+
+// Source time of a clip at an offset into it on the timeline.
+export const sourceAt = (clip, offset) => clip.in + offset * (isVideo(clip) ? clip.speed : 1);
+
+export function outputSize() {
+  if (state.canvas) return {width: state.canvas.width, height: state.canvas.height};
+  const first = state.clips[0];
+  if (!first || first.kind === "color") return {width: 1920, height: 1080};
+  const source = state.sources[first.source];
+  return {width: Math.max(2, Math.floor(source.width / 2) * 2), height: Math.max(2, Math.floor(source.height / 2) * 2)};
+}
+
+export function background() { return state.canvas ? state.canvas.background : "#000000"; }
+
+// ---------- lookups ----------
+
+export function listOf(kind) {
+  return {clip: state.clips, overlay: state.overlays, sound: state.sounds, marker: state.markers,
+          caption: state.subtitles.items}[kind];
+}
+
+export function find(kind, id) { return listOf(kind).find(item => item.id === id) || null; }
+
+export const selected = () => (state.selection ? find(state.selection.kind, state.selection.id) : null);
+
+// Where an overlay sits at timeline time t: its box, moved by its keyframes.
+export function boxAt(item, t) {
+  const keys = item.keys;
+  if (!keys.length) return {x: item.x, y: item.y, w: item.w, h: item.h};
+  const local = t - item.start;
+  if (local <= keys[0].t) return {...keys[0]};
+  const last = keys[keys.length - 1];
+  if (local >= last.t) return {...last};
+  const after = keys.findIndex(key => key.t > local);
+  const a = keys[after - 1], b = keys[after];
+  const f = (local - a.t) / (b.t - a.t);
+  const mix = name => a[name] + (b[name] - a[name]) * f;
+  return {x: mix("x"), y: mix("y"), w: mix("w"), h: mix("h")};
+}
+
+// An overlay's opacity at time t, with its fades.
+export function alphaAt(item, t) {
+  let alpha = item.opacity;
+  if (item.fadeIn) alpha *= clamp((t - item.start) / item.fadeIn, 0, 1);
+  if (item.fadeOut) alpha *= clamp((item.end - t) / item.fadeOut, 0, 1);
+  return alpha;
+}
+
+export const visibleAt = (item, t) => item.start <= t && t < item.end;
+
+// ---------- edits ----------
+
+// Split the clip under t and return the index of the clip that starts at t.
+// Points within a frame of a clip edge snap to it instead of leaving a sliver.
+export function splitAt(t) {
+  const clips = state.clips;
+  let start = 0;
+  for (let i = 0; i < clips.length; i++) {
+    const clip = clips[i], end = start + span(clip);
+    if (t <= start) return i;
+    if (t < end) {
+      const frame = frameOf(clip);
+      if (t - start < frame) return i;
+      if (end - t < frame) return i + 1;
+      const offset = Math.round(t - start);
+      if (isVideo(clip)) {
+        const cut = clip.in + Math.round(offset * clip.speed);
+        clips.splice(i, 1, {...copy(clip), out: cut, fadeOut: 0, audioFadeOut: 0, transition: null},
+                     {...copy(clip), id: newId(), in: cut, fadeIn: 0, audioFadeIn: 0});
+      } else {  // Pictures and colours always start at 0.
+        clips.splice(i, 1, {...copy(clip), out: offset, fadeOut: 0, transition: null},
+                     {...copy(clip), id: newId(), out: clip.out - offset, fadeIn: 0});
+      }
+      return i + 1;
+    }
+    start = end;
+  }
+  return clips.length;
+}
+
+// Move timed items at or after `at` by `length` (ripple). Overlays spanning
+// `at` stretch so they keep covering the same picture.
+function shiftAfter(at, length) {
+  for (const item of state.overlays) {
+    if (item.start >= at) item.start += length;
+    if (item.end > at) item.end += length;
+  }
+  for (const item of state.subtitles.items) {
+    if (item.start >= at) item.start += length;
+    if (item.end > at) item.end += length;
+  }
+  for (const item of state.sounds) if (item.start >= at) item.start += length;
+  for (const item of state.markers) if (item.t >= at) item.t += length;
+}
+
+// Change the clip at `index` (its range or speed) and move what follows by
+// the change in its length, as a ripple edit would.
+export function retimeClip(index, apply) {
+  const clip = state.clips[index];
+  const end = clipStart(index) + span(clip), before = span(clip);
+  apply(clip);
+  const delta = span(clip) - before;
+  if (delta > 0) shiftAfter(end, delta);
+  else if (delta < 0) collapse(end + delta, end);
+}
+
+// Remove the time [from, to) from overlays, captions, sounds, and markers.
+function collapse(from, to) {
+  const removed = to - from;
+  const move = t => (t <= from ? t : t < to ? from : t - removed);
+  for (const item of [...state.overlays, ...state.subtitles.items]) {
+    item.start = move(item.start);
+    item.end = move(item.end);
+  }
+  state.overlays = state.overlays.filter(item => item.end - item.start >= MIN_ITEM / 10);
+  state.subtitles.items = state.subtitles.items.filter(item => item.end - item.start >= MIN_ITEM / 10);
+  for (const item of state.sounds) item.start = move(item.start);
+  for (const item of state.markers) item.t = move(item.t);
+}
+
+export function insertClips(t, pieces) {
+  const index = splitAt(t);
+  const at = clipStart(index);
+  const added = pieces.map(piece => ({...copy(piece), id: newId()}));
+  state.clips.splice(index, 0, ...added);
+  shiftAfter(at, added.reduce((sum, clip) => sum + span(clip), 0));
+  return added;
+}
+
+// Remove [a, b) from the edit; everything after it moves left with the video.
+export function removeRange(a, b) {
+  const first = splitAt(a), last = splitAt(b);
+  const from = clipStart(first);
+  const removed = state.clips.slice(first, last).reduce((sum, clip) => sum + span(clip), 0);
+  state.clips.splice(first, last - first);
+  if (removed) collapse(from, from + removed);
+}
+
+export function markedRange() {
+  const {marks} = state;
+  if (marks.in === null || marks.out === null) return null;
+  const [a, b] = [Math.min(marks.in, marks.out), Math.max(marks.in, marks.out)];
+  return b > a ? [a, b] : null;
+}
+
+// ---------- history ----------
+
+const history = {undo: [], redo: [], pending: null};
+
+export const snapshot = () => JSON.stringify({
+  canvas: state.canvas, clips: state.clips, overlays: state.overlays, sounds: state.sounds,
+  markers: state.markers, subtitles: state.subtitles,
+});
+
+function restore(text) {
+  Object.assign(state, JSON.parse(text));
+}
+
+export function beginChange() { if (history.pending === null) history.pending = snapshot(); }
+
+export function endChange() {
+  if (history.pending !== null && history.pending !== snapshot()) {
+    history.undo.push(history.pending);
+    if (history.undo.length > 200) history.undo.shift();
+    history.redo = [];
+  }
+  history.pending = null;
+}
+
+export function change(apply) {
+  beginChange();
+  apply();
+  endChange();
+  app.refresh();
+}
+
+function travel(from, to) {
+  if (!from.length) return;
+  to.push(snapshot());
+  restore(from.pop());
+  if (state.selection && !selected()) state.selection = null;
+  state.playhead = Math.min(state.playhead, total());
+  app.refresh(true);
+}
+
+export const undo = () => travel(history.undo, history.redo);
+export const redo = () => travel(history.redo, history.undo);
+export const canUndo = () => history.undo.length > 0;
+export const canRedo = () => history.redo.length > 0;
+
+export function resetHistory() {
+  history.undo = [];
+  history.redo = [];
+  history.pending = null;
+}
+
+// ---------- the edit as the server stores it ----------
+
+const withoutId = ({id, ...item}) => item;
+
+export function toEdit() {
+  return {
+    canvas: state.canvas,
+    clips: state.clips.map(withoutId),
+    overlays: state.overlays.map(withoutId),
+    sounds: state.sounds.map(withoutId),
+    markers: state.markers.map(withoutId),
+    subtitles: {style: state.subtitles.style, items: state.subtitles.items.map(withoutId)},
+  };
+}
+
+// Load a checked edit whose sources are named by `ids` (file key -> source id).
+export function loadEdit(edit, ids) {
+  const withSource = item => ({...item, id: newId(), ...(item.source ? {source: ids[item.source]} : {})});
+  state.canvas = edit.canvas;
+  state.clips = edit.clips.map(withSource);
+  state.overlays = edit.overlays.map(withSource);
+  state.sounds = edit.sounds.map(withSource);
+  state.markers = edit.markers.map(withSource);
+  state.subtitles = {style: edit.subtitles.style, items: edit.subtitles.items.map(withSource)};
+}
+
+export const EMPTY_SNAPSHOT = snapshot();

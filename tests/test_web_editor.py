@@ -10,6 +10,7 @@ import json
 from pathlib import Path
 import shutil
 import threading
+import time
 import urllib.error
 import urllib.request
 
@@ -43,6 +44,14 @@ def test_output_path_skips_existing_files(tmp_path):
     assert output_path(source) == tmp_path / "clip-편집.mp4"
     (tmp_path / "clip-편집.mp4").touch()
     assert output_path(source) == tmp_path / "clip-편집 (2).mp4"
+
+
+def test_page_files_are_served_only_from_the_web_folder(call):
+    status, headers, body = call("GET", "/")
+    assert status == 200 and headers["Content-Type"].startswith("text/html") and b"<html" in body
+    assert call("GET", "/style.css")[0] == 200
+    for path in ("/../web_editor.py", "/web_editor.py", "/%2e%2e/media.py", "/missing.js"):
+        assert call("GET", path)[0] == 404, path
 
 
 def test_media_serves_byte_ranges_for_seeking(server, call, tmp_path):
@@ -210,7 +219,26 @@ def test_autosave_keeps_the_edit_and_restores_it(server, call, make_video, tmp_p
     assert Path(stored["files"]["f1"]["path"]).is_absolute()
     restored = json.loads(call("POST", "/api/autosave/restore", {})[2])
     assert restored["path"] == "C:\\work\\편집.vedit" and restored["missing"] == []
-    assert restored["edit"]["clips"] == [{"source": "f1", "in": 0, "out": 2 * S}]
+    clip = restored["edit"]["clips"][0]
+    assert (clip["source"], clip["in"], clip["out"]) == ("f1", 0, 2 * S)
+
+
+def wait_for(call, job):
+    """Poll a job until it ends; return its final state."""
+    deadline = time.monotonic() + 120
+    while job["state"] in ("queued", "running"):
+        assert time.monotonic() < deadline, job
+        time.sleep(0.05)
+        status, _, body = call("GET", f"/api/jobs/{job['id']}")
+        assert status == 200
+        job = json.loads(body)
+    return job
+
+
+def export(call, project):
+    status, _, body = call("POST", "/api/export", {"project": project})
+    assert status == 200, body
+    return json.loads(body)
 
 
 def test_export_rejects_unknown_sources_and_bad_edits(server, call, tmp_path):
@@ -250,13 +278,38 @@ def test_export_writes_next_to_the_first_source_without_upload(  # Bug 5
                       "x": 0.7, "y": 0.05, "w": 0.2, "h": 0.2}],
         "sounds": [{"source": sound["id"], "start": S, "length": 500_000, "volume": 0.8}],
     }
-    for expected in ("원본 영상-편집.mp4", "원본 영상-편집 (2).mp4"):
-        status, _, body = call("POST", "/api/export", {"project": project})
-        assert status == 200, body
-        output = Path(json.loads(body)["path"])
+    jobs = [export(call, project), export(call, project)]  # The second waits for the first.
+    for job, expected in zip(jobs, ("원본 영상-편집.mp4", "원본 영상-편집 (2).mp4")):
+        job = wait_for(call, job)
+        assert (job["state"], job["progress"], job["error"]) == ("done", 1, None)
+        output = Path(job["result"]["path"])
         assert output == source.resolve().with_name(expected)
         result = streams(output)
         assert result["video"][1] == 90
         assert result["audio"][0] == pytest.approx(3.0, abs=1 / 30)
     assert sorted(path.name for path in folder.iterdir()) == [
         "원본 영상-편집 (2).mp4", "원본 영상-편집.mp4", "원본 영상.mp4"]
+
+
+def test_export_can_be_cancelled_and_leaves_nothing_behind(call, make_video, tmp_path):
+    source = tmp_path / "long.mp4"
+    shutil.copy(make_video("long.mp4", 30, 30), source)
+    video = open_path(call, source, "video")
+    project = {"canvas": {"width": 1920, "height": 1080, "fps": 60, "background": "#000000"},
+               "clips": [{"source": video["id"], "in": 0, "out": 30 * S, "fit": "blur"}]}
+    job = export(call, project)
+    status, _, body = call("POST", f"/api/jobs/{job['id']}/cancel", {})
+    assert status == 200
+    assert wait_for(call, json.loads(body))["state"] == "cancelled"
+    assert sorted(path.name for path in tmp_path.iterdir()) == ["long.mp4"]
+    assert call("POST", "/api/jobs/unknown/cancel", {})[0] == 422
+
+
+def test_failed_export_reports_the_ffmpeg_error(server, call, make_video, tmp_path):
+    source = tmp_path / "clip.mp4"
+    shutil.copy(make_video("plain.mp4", 6, 6), source)
+    video = open_path(call, source, "video")
+    source.write_bytes(b"gone")  # The file changed after it was opened.
+    job = wait_for(call, export(call, {"clips": [{"source": video["id"], "in": 0, "out": 2 * S}]}))
+    assert job["state"] == "failed" and job["error"].startswith("FFmpeg 오류")
+    assert not [path for path in tmp_path.iterdir() if path.name.startswith(".video-editor-")]
