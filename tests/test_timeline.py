@@ -89,20 +89,20 @@ def test_sounds_are_cut_to_their_file_and_the_edit():
 def test_graph_scales_other_sizes_and_fills_missing_sound_with_silence():
     checked = check_project(project([{"source": "v", "in": 0, "out": S},
                                      {"source": "m", "in": 0, "out": S}]), SOURCES)
-    inputs, graph, video, audio = build_graph(checked)
+    inputs, graph, video, audio, _ = build_graph(checked)
     assert inputs[1] == ["-ss", "0.000000", "-t", "1.000000", "-i", "mute.mp4"]
     lines = graph.split(";\n")
     assert "scale" not in "".join(line for line in lines if line.startswith("[0:0]"))
     assert any(line.startswith("[s1]scale=320:180") for line in lines)
     assert any(line.startswith("anullsrc") for line in lines)
-    assert "concat=n=2:v=1:a=1" in lines[-1] and "fps=30/1" in graph
+    assert "concat=n=2:v=1:a=1" in graph and "fps=30/1" in graph
     assert (video, audio) == ("base", "abase")
 
 
 def test_graph_without_any_sound_has_no_audio():
     checked = check_project(project([{"source": "m", "in": 0, "out": S}]), SOURCES)
-    _, graph, _, audio = build_graph(checked)
-    assert audio is None and "concat=n=1:v=1:a=0" in graph
+    _, graph, _, audio, _ = build_graph(checked)
+    assert audio is None and "concat" not in graph and "[v0]null[base]" in graph
 
 
 def test_graph_follows_the_canvas_and_fit_modes():
@@ -113,9 +113,9 @@ def test_graph_follows_the_canvas_and_fit_modes():
                                      {"kind": "color", "color": "#ff0000", "in": 0, "out": S},
                                      {"kind": "image", "source": "i", "in": 0, "out": S}],
                                     canvas=canvas), SOURCES)
-    inputs, graph, _, _ = build_graph(checked)
+    inputs, graph, _, _, _ = build_graph(checked)
     assert "pad=1080:1920:(ow-iw)/2:(oh-ih)/2:color=0x112233" in graph
-    assert "force_original_aspect_ratio=increase,crop=1080:1920[f1]" in graph
+    assert "force_original_aspect_ratio=increase,crop=1080:1920,setsar=1[f1]" in graph
     assert "gblur=sigma=76.80" in graph and "fps=60/1" in graph
     assert "color=c=0xff0000:s=1080x1920:r=60/1:d=1.000000" in graph
     assert inputs[-1] == ["-loop", "1", "-framerate", "60/1", "-t", "1.000000", "-i", "logo.png"]
@@ -124,7 +124,7 @@ def test_graph_follows_the_canvas_and_fit_modes():
 def test_graph_times_overlays_and_mixes_sounds_without_normalizing():
     data = project(overlays=[{"type": "image", "source": "i", "start": S, "end": 2 * S, **BOX}],
                    sounds=[{"source": "s", "start": 1_500_000, "length": 500_000, "volume": 1}])
-    inputs, graph, video, audio = build_graph(check_project(data, SOURCES))
+    inputs, graph, video, audio, _ = build_graph(check_project(data, SOURCES))
     assert [arguments[-1] for arguments in inputs] == ["clip.mp4", "logo.png", "pop.wav"]
     assert "overlay=80:44:enable='between(t,1.000000,2.000000)'" in graph
     assert "adelay=delays=1500:all=1" in graph and "normalize=0" in graph
@@ -134,7 +134,7 @@ def test_graph_times_overlays_and_mixes_sounds_without_normalizing():
 def test_round_mosaic_cuts_an_ellipse_only_while_it_shows():
     mosaic = {"type": "mosaic", "start": S, "end": 2 * S, "style": "pixel", "strength": 50,
               "shape": "ellipse", **BOX}
-    _, graph, _, _ = build_graph(check_project(project(overlays=[mosaic]), SOURCES))
+    _, graph, _, _, _ = build_graph(check_project(project(overlays=[mosaic]), SOURCES))
     assert "format=gbrap,geq=r='r(X,Y)'" in graph
     assert graph.count("enable='between(t,1.000000,2.000000)'") == 2  # The ellipse and the overlay.
     rejects(project(overlays=[{**mosaic, "shape": "star"}]), "모자이크 모양")

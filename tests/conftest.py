@@ -57,7 +57,11 @@ def make_video(tools, media_folder):
     The picture is `video_seconds` long; a 440 Hz tone of `audio_seconds` is
     added when given, so audio can run past the last frame.
     """
+    made = {}
+
     def make(name, video_seconds, audio_seconds=None, size="320x180"):
+        spec = (video_seconds, audio_seconds, size)
+        assert made.setdefault(name, spec) == spec, f"{name} was made with other settings"
         path = media_folder / name
         if not path.exists():
             inputs = ["-f", "lavfi", "-i",

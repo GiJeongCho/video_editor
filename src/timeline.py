@@ -175,7 +175,7 @@ def fields(item, spec):
     return result
 
 
-def source_ref(kinds, allowed):
+def source_ref(kinds, allowed, default=REQUIRED):
     """A source id that must name an opened file of one of the `allowed` kinds."""
     def check(value):
         if not isinstance(value, str) or value not in kinds:
@@ -183,7 +183,7 @@ def source_ref(kinds, allowed):
         if kinds[value] not in allowed:
             raise ValueError(WRONG_FILE)
         return value
-    check.default = REQUIRED
+    check.default = default
     check.message = UNKNOWN_FILE
     return check
 
@@ -227,7 +227,7 @@ def clip_spec(kinds, kind):
         "in": ticks(), "out": ticks(),
         "fadeIn": ticks(0), "fadeOut": ticks(0),
         "fit": choice(FITS, "fit"),
-        "grade": record(GRADE, fields({}, GRADE)),
+        "grade": record({**GRADE, "lut": source_ref(kinds, ("lut",), None)}, {**fields({}, GRADE), "lut": None}),
         "transform": record(TRANSFORM, fields({}, TRANSFORM)),
         "transition": record({"type": choice(TRANSITIONS, "fade"),
                               "duration": ticks(500_000)}, None),
@@ -266,7 +266,7 @@ def overlay_spec(kinds, kind):
         "type": choice((kind,)), "start": ticks(), "end": ticks(),
         **{key: fraction() for key in ("x", "y", "w", "h")},
         "opacity": number(0, 1, 1.0), "fadeIn": ticks(0), "fadeOut": ticks(0),
-        "blend": choice(BLENDS, "normal"), "keys": listing(record(KEY), MAX_KEYS),
+        "blend": choice(BLENDS, "normal"), "keys": listing(record(KEY), MAX_KEYS), "ease": flag(),
     }
     if kind == "mosaic":
         spec.update(style=choice(STYLES, message="모자이크 방식이 잘못됐습니다."),
@@ -308,7 +308,7 @@ def check_overlay(item, kinds):
 def sound_spec(kinds):
     return {"source": source_ref(kinds, ("audio", "video")), "in": ticks(0), "start": ticks(),
             "length": ticks(), "volume": number(0, 2, REQUIRED, "효과음 크기는 0~200%여야 합니다."),
-            "fadeIn": ticks(0), "fadeOut": ticks(0), "duck": flag()}
+            "fadeIn": ticks(0), "fadeOut": ticks(0), "duck": flag(), "denoise": number(0, 100, 0)}
 
 
 def check_sound(item, kinds):
@@ -383,7 +383,7 @@ def span(clip):
     return math.floor((clip["out"] - clip["in"]) / clip.get("speed", 1.0) + 0.5)
 
 
-def check_project(data, sources):
+def check_project(data, sources, caption_images=None):
     """Validate an edit for export and resolve its source ids.
 
     `sources` maps ids to inspected media (see media.inspect_media) plus "path".
@@ -391,7 +391,8 @@ def check_project(data, sources):
     pieces shorter than one frame are dropped. Overlays, captions, and sounds
     are cut to the length of the edit. Text must arrive drawn as a picture.
     """
-    edit = check_edit(data, {key: info["kind"] for key, info in sources.items()})
+    kinds = {key: info["kind"] for key, info in sources.items()}
+    edit = check_edit(data, kinds)
     tracks = edit["tracks"]
     if tracks["videoMuted"]:
         for clip in edit["clips"]:
@@ -402,6 +403,8 @@ def check_project(data, sources):
         edit["sounds"] = []
     if tracks["captionsHidden"]:
         edit["subtitles"]["items"] = []
+    if any(item["text"].strip() for item in edit["subtitles"]["items"]):
+        raise ValueError("자막이 들어 있는 프로젝트는 웹 편집기에서 내보내세요.")
     clips = []
     for clip in edit["clips"]:
         if clip["kind"] == "video":
@@ -413,6 +416,8 @@ def check_project(data, sources):
                 continue
         if "source" in clip:
             clip["source"] = sources[clip["source"]]
+        if clip["grade"]["lut"]:
+            clip["grade"]["lut"] = sources[clip["grade"]["lut"]]
         clips.append(clip)
     if not clips:
         raise ValueError("내보낼 영상이 없습니다.")
@@ -446,10 +451,22 @@ def check_project(data, sources):
         if sound["length"] > 0:
             sounds.append({**sound, "source": source})
 
-    captions = [{**item, "end": min(item["end"], total)} for item in edit["subtitles"]["items"]
-                if item["start"] < total and item["text"].strip()]
+    captions = []
+    if caption_images is not None and not tracks["captionsHidden"]:
+        spec = {"source": source_ref(kinds, ("image",)), "start": ticks(), "end": ticks()}
+        if not isinstance(caption_images, list) or len(caption_images) > 2 * MAX_ITEMS:
+            raise ValueError("자막 그림 형식이 잘못됐습니다.")
+        last_end = 0
+        for item in caption_images:
+            cue = fields(item, spec)
+            if not last_end <= cue["start"] < cue["end"]:
+                raise ValueError("자막 그림의 시간 순서가 잘못됐습니다.")
+            last_end = cue["end"]
+            if cue["start"] < total:
+                captions.append({**cue, "source": sources[cue["source"]], "end": min(cue["end"], total)})
     markers = sorted((marker for marker in edit["markers"] if marker["t"] < total),
                      key=lambda marker: marker["t"])
     return {"canvas": edit["canvas"], "clips": clips, "overlays": overlays, "sounds": sounds,
-            "markers": markers, "subtitles": {"style": edit["subtitles"]["style"], "items": captions},
+            "markers": markers, "subtitles": {"style": edit["subtitles"]["style"], "items": []},
+            "caption_images": captions,
             "total": total}

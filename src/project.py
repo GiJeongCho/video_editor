@@ -25,7 +25,7 @@ from media import inspect_media
 from timeline import check_edit, kept_ranges, parse_cuts
 
 
-KINDS = ("video", "audio", "image")
+KINDS = ("video", "audio", "image", "lut")
 DAMAGED = "프로젝트 파일이 손상됐습니다."
 
 
@@ -58,14 +58,22 @@ def save_project(path, edit, sources, relative=True, **extra):
         if source_id not in keys:
             info = sources[source_id]
             keys[source_id] = key = f"f{len(keys) + 1}"
-            files[key] = {"path": reference(info["path"], path.parent) if relative else str(info["path"]),
+            # A derived copy (reversed, stabilised) is stored as its original and the
+            # operation, so it can be made again where the cache does not have it.
+            original = info.get("derived", {}).get("path", info["path"])
+            files[key] = {"path": reference(original, path.parent) if relative else str(original),
                           "kind": info["kind"]}
+            if info.get("derived"):
+                files[key]["derive"] = info["derived"]["op"]
             if "duration" in info:
                 files[key]["duration"] = info["duration"]
         return keys[source_id]
 
     def swap(item):
-        return {**item, "source": key_of(item["source"])} if "source" in item else item
+        item = {**item, "source": key_of(item["source"])} if item.get("source") else item
+        if (item.get("grade") or {}).get("lut"):
+            item["grade"] = {**item["grade"], "lut": key_of(item["grade"]["lut"])}
+        return item
 
     lists = {name: [swap(item) for item in edit[name]] for name in ("clips", "overlays", "sounds")}
     bin_keys = [key_of(source_id) for source_id in edit["bin"]]
@@ -97,8 +105,10 @@ def read_project(path):
                 or not entry["path"] or entry.get("kind") not in KINDS):
             raise ValueError(DAMAGED)
         duration = entry.get("duration")
+        derive = entry.get("derive")
         files[key] = {"path": (path.parent / entry["path"]).resolve(), "kind": entry["kind"],
-                      "duration": duration if type(duration) is int else None}
+                      "duration": duration if type(duration) is int else None,
+                      "derive": derive if derive in ("reverse", "stabilize") else None}
     return files, check_edit(data, {key: entry["kind"] for key, entry in files.items()})
 
 
@@ -112,7 +122,7 @@ def _read_version_1(data, path):
     if info["kind"] != "video":
         raise ValueError("The source has no video stream.")
     ranges = kept_ranges(parse_cuts(data.get("cuts_us")), info["duration"], info["limit"], info["frame"])
-    files = {"f1": {"path": source, "kind": "video", "duration": info["duration"]}}
+    files = {"f1": {"path": source, "kind": "video", "duration": info["duration"], "derive": None}}
     clips = [{"source": "f1", "in": start, "out": end} for start, end in ranges]
     return files, check_edit({"clips": clips}, {"f1": "video"})
 

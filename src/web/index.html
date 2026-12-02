@@ -19,6 +19,7 @@
       <button id="save-project" type="button" disabled title="Ctrl+S">저장</button>
       <button id="save-as" type="button" disabled title="Ctrl+Shift+S">다른 이름으로 저장</button>
       <button id="export" class="primary" disabled>MP4 내보내기</button>
+      <button id="export-options" type="button" disabled>내보내기 설정</button>
     </div>
   </header>
   <main>
@@ -28,7 +29,7 @@
         <div id="resources" class="resources-body"></div>
       </aside>
       <section class="panel preview" aria-labelledby="preview-title">
-        <div class="panel-head"><h2 id="preview-title">미리보기</h2><span id="filename" class="muted"></span></div>
+        <div class="panel-head"><h2 id="preview-title">미리보기</h2><span id="filename" class="muted"></span><button id="canvas-settings" type="button" disabled title="화면 크기·비율·프레임 레이트">화면 설정</button></div>
         <div id="viewer" class="viewer">
           <div id="empty">
             <div class="play-icon" aria-hidden="true">▶</div>
@@ -96,6 +97,8 @@
           <button id="add-image" type="button" disabled>이미지</button>
           <button id="add-text" type="button" disabled>텍스트</button>
           <button id="add-sound" type="button" disabled>효과음</button>
+          <button id="add-shape" type="button" disabled>도형</button>
+          <button id="add-pip" type="button" disabled title="영상 위에 다른 영상을 작게 얹습니다 (크로마키 가능)">화면 속 영상</button>
         </div>
         <div class="group">
           <button id="freeze" type="button" disabled title="재생 위치의 화면을 2초 동안 멈춰 보여 줍니다">정지 화면</button>
@@ -114,6 +117,7 @@
           <div class="label ruler-label"></div>
           <div class="label" id="label-video">영상</div>
           <div class="label" id="label-effects">효과</div>
+          <div class="label" id="label-captions">자막</div>
           <div class="label" id="label-sounds">소리</div>
         </div>
         <div id="tracks-scroll" class="tracks-scroll">
@@ -121,6 +125,7 @@
             <div id="ruler" class="ruler"></div>
             <div id="lane-video" class="lane video-lane"></div>
             <div id="lane-effects" class="lane"></div>
+            <div id="lane-captions" class="lane"></div>
             <div id="lane-sounds" class="lane"></div>
             <div id="marked" class="marked" hidden></div>
             <div id="insert-line" class="insert-line" hidden></div>
@@ -134,6 +139,67 @@
     <p id="status" role="status"></p>
   </main>
   <aside id="jobs" class="jobs" aria-live="polite" hidden></aside>
+  <dialog id="export-dialog" class="help-dialog canvas-dialog" aria-labelledby="export-title">
+    <h2 id="export-title">내보내기 설정</h2>
+    <form id="export-form">
+      <div class="field"><label for="export-preset">프리셋</label><select id="export-preset">
+        <option value="source">프로젝트 설정 유지</option>
+        <option value="youtube1080">YouTube 1080p</option>
+        <option value="youtube1440">YouTube 1440p</option>
+        <option value="youtube2160">YouTube 4K</option>
+        <option value="shorts">Shorts 1080 × 1920</option>
+        <option value="compact">용량 절약 720p</option>
+        <option value="custom">사용자 지정</option>
+      </select></div>
+      <div class="field"><label for="export-format">형식</label><select id="export-format">
+        <option value="mp4">MP4 · H.264 / AAC</option>
+        <option value="mov">MOV · H.264 / AAC</option>
+        <option value="webm">WebM · VP9 / Opus</option>
+      </select></div>
+      <div class="field"><label for="export-width">해상도</label><div class="size-inputs">
+        <input id="export-width" type="number" min="16" max="8192" step="2" required aria-label="출력 가로 픽셀">
+        <span>×</span>
+        <input id="export-height" type="number" min="16" max="8192" step="2" required aria-label="출력 세로 픽셀">
+      </div></div>
+      <div class="field"><label for="export-fit">화면 맞춤</label><select id="export-fit">
+        <option value="pad">전체 화면 유지 (여백)</option>
+        <option value="crop">화면 채우기 (가운데 크롭)</option>
+      </select></div>
+      <div class="field"><label for="export-fps">프레임 레이트</label><select id="export-fps">
+        <option value="">프로젝트와 동일</option><option>24</option><option>25</option><option>30</option><option>50</option><option>60</option>
+      </select></div>
+      <div class="field"><label for="export-quality">화질</label><select id="export-quality">
+        <option value="high">높음</option><option value="standard">표준</option><option value="compact">작은 용량</option>
+      </select></div>
+      <div class="field"><label for="export-encoder">인코더</label><select id="export-encoder">
+        <option value="cpu">CPU</option><option value="auto">자동 (NVIDIA GPU 우선)</option>
+      </select></div>
+      <p id="export-summary" class="hint" aria-live="polite"></p>
+      <div class="buttons"><button id="export-close" type="button">닫기</button><button class="primary" type="submit">내보내기</button></div>
+    </form>
+  </dialog>
+  <dialog id="canvas-dialog" class="help-dialog canvas-dialog">
+    <h2>화면 설정</h2>
+    <form id="canvas-form" method="dialog">
+      <div class="field"><label for="canvas-preset">크기</label>
+        <select id="canvas-preset">
+          <option value="auto">첫 영상 따르기</option>
+          <option value="1920x1080">1920×1080 (16:9, 유튜브)</option>
+          <option value="3840x2160">3840×2160 (4K)</option>
+          <option value="1280x720">1280×720 (720p)</option>
+          <option value="1080x1920">1080×1920 (9:16, 쇼츠·릴스)</option>
+          <option value="1080x1080">1080×1080 (1:1)</option>
+          <option value="1080x1350">1080×1350 (4:5, 인스타)</option>
+          <option value="custom">직접 입력</option>
+        </select></div>
+      <div class="field"><label>가로×세로</label><span class="size-inputs"><input id="canvas-width" type="number" min="16" max="8192" step="2"> × <input id="canvas-height" type="number" min="16" max="8192" step="2"></span></div>
+      <div class="field"><label for="canvas-fps">프레임</label>
+        <select id="canvas-fps"><option value="auto">첫 영상 따르기</option><option value="23.976">23.976</option><option value="24">24</option><option value="25">25</option><option value="29.97">29.97</option><option value="30">30</option><option value="50">50</option><option value="59.94">59.94</option><option value="60">60</option></select></div>
+      <div class="field"><label for="canvas-background">배경색</label><input id="canvas-background" type="color" value="#000000"></div>
+      <p class="hint">크기가 다른 영상은 각 클립의 ‘화면 맞춤’(맞춤·채우기·흐린 배경)대로 들어갑니다.</p>
+      <div class="buttons dialog-buttons"><button value="cancel">취소</button><button id="canvas-apply" class="primary" value="apply">적용</button></div>
+    </form>
+  </dialog>
   <dialog id="help-dialog" class="help-dialog">
     <h2>단축키</h2>
     <div id="help-keys" class="keys"></div>

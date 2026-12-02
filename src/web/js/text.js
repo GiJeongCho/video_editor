@@ -3,6 +3,51 @@
 
 import {outputSize} from "./model.js";
 
+export const TEXT_TEMPLATES = {
+  plain: {name: "기본 텍스트", y: 0.8, h: 0.09, style: {}},
+  title: {name: "중앙 제목", y: 0.4, h: 0.15, style: {color: "#ffe08a", shadow: 65}},
+  lower: {name: "하단 이름표", y: 0.79, h: 0.1, style: {align: "left", boxOpacity: 0.8, box: "#242050"}},
+  note: {name: "상단 메모", y: 0.07, h: 0.09, style: {italic: true, boxOpacity: 0.65}},
+};
+
+// The latest cue takes precedence while cues overlap.
+export function activeCaption(cues, time) {
+  let active = null;
+  for (const cue of cues) {
+    if (cue.start <= time && time < cue.end && cue.text.trim() && (!active || active.start <= cue.start)) active = cue;
+  }
+  return active;
+}
+
+export function captionSegments(cues, duration) {
+  const items = cues.filter(cue => cue.start < duration && cue.text.trim()).sort((a, b) => a.start - b.start);
+  const times = [...new Set(items.flatMap(cue => [cue.start, Math.min(duration, cue.end)]))].sort((a, b) => a - b);
+  const active = [], segments = [];
+  let next = 0;
+  for (let i = 0; i < times.length - 1; i++) {
+    const start = times[i], end = times[i + 1];
+    while (next < items.length && items[next].start <= start) active.push(items[next++]);
+    while (active.length && active.at(-1).end <= start) active.pop();
+    const cue = active.at(-1), previous = segments.at(-1);
+    if (cue && previous?.cue === cue && previous.end === start) previous.end = end;
+    else if (cue) segments.push({cue, start, end});
+  }
+  return segments;
+}
+
+// Build the same drawable text for the compositor and the export.
+export function captionOverlay(cue, style, size) {
+  const {id, start, end, text} = cue;
+  const {font, color, bold, box, boxOpacity, outline, outlineWidth} = style;
+  const h = Math.min(0.9, (text.split("\n").length * 1.2 + 0.2) * style.size / 100);
+  const item = {id: "caption:" + id, start, end, text, type: "text", font, color, bold, box, boxOpacity,
+                stroke: outline, strokeWidth: outlineWidth, h, align: "center", lineHeight: 1.2};
+  const w = Math.min(0.94, textWidth(item, h, size)), margin = style.margin / 100;
+  const y = style.position === "middle" ? (1 - h) / 2 : style.position === "top" ? margin : 1 - h - margin;
+  return {...item, w, x: (1 - w) / 2, y: Math.max(0, Math.min(1 - h, y)),
+          keys: [], blend: "normal", opacity: 1, fadeIn: 0, fadeOut: 0};
+}
+
 export const FONT = '"Malgun Gothic", "Apple SD Gothic Neo", "Noto Sans KR", sans-serif';
 const measure = document.createElement("canvas").getContext("2d");
 
@@ -18,8 +63,7 @@ function fontOf(item, pixels) {
 }
 
 // Width (fraction of the frame) a caption needs at height h (fraction).
-export function textWidth(item, h) {
-  const {width, height} = outputSize();
+export function textWidth(item, h, {width, height} = outputSize()) {
   const size = fontSize(item, h * height);
   measure.font = fontOf(item, size);
   const widest = Math.max(...lines(item).map(line => measure.measureText(line || " ").width));
@@ -114,8 +158,7 @@ export function drawShape(item, w, h) {
 }
 
 // The drawing for a text or shape overlay at its exported pixel size.
-export function drawOverlay(item) {
-  const {width, height} = outputSize();
+export function drawOverlay(item, {width, height} = outputSize()) {
   const w = Math.max(2, Math.round(item.w * width)), h = Math.max(2, Math.round(item.h * height));
   return item.type === "text" ? drawText(item, w, h) : drawShape(item, w, h);
 }

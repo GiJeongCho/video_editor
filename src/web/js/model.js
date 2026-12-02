@@ -41,7 +41,7 @@ export const newId = () => "n" + nextId++;
 
 export function newClip(kind, fields) {
   const clip = {id: newId(), kind, in: 0, out: 0, fadeIn: 0, fadeOut: 0, fit: "fit",
-                grade: copy(GRADE), transform: copy(TRANSFORM), transition: null};
+                grade: {...copy(GRADE), lut: null}, transform: copy(TRANSFORM), transition: null};
   if (kind === "video") {
     Object.assign(clip, {source: null, speed: 1, volume: 1, muted: false, audioFadeIn: 0,
                          audioFadeOut: 0, denoise: 0});
@@ -55,7 +55,7 @@ export function newClip(kind, fields) {
 
 export function newOverlay(type, fields) {
   const item = {id: newId(), type, start: 0, end: 0, x: 0, y: 0, w: 0.2, h: 0.2, opacity: 1,
-                fadeIn: 0, fadeOut: 0, blend: "normal", keys: []};
+                fadeIn: 0, fadeOut: 0, blend: "normal", keys: [], ease: false};
   if (type === "mosaic") Object.assign(item, {style: "pixel", strength: 50, shape: "rect"});
   else if (type === "text") Object.assign(item, {text: "", color: "#ffffff", ...copy(TEXT_STYLE), typewriter: false});
   else if (type === "shape") Object.assign(item, {shape: "rect", color: "#ffdd00", fill: false, thickness: 6});
@@ -66,7 +66,15 @@ export function newOverlay(type, fields) {
 
 export function newSound(fields) {
   return {id: newId(), source: null, in: 0, start: 0, length: 0, volume: 1, fadeIn: 0, fadeOut: 0,
-          duck: false, ...fields};
+          duck: false, denoise: 0, ...fields};
+}
+
+export function audioEdit() {
+  const {clips, overlays, sounds, tracks} = toEdit();
+  return {
+    clips, overlays: overlays.filter(item => item.type === "video"), sounds,
+    tracks: {videoMuted: tracks.videoMuted, effectsHidden: tracks.effectsHidden, soundsMuted: tracks.soundsMuted},
+  };
 }
 
 // ---------- time ----------
@@ -126,19 +134,55 @@ export function find(kind, id) { return listOf(kind).find(item => item.id === id
 
 export const selected = () => (state.selection ? find(state.selection.kind, state.selection.id) : null);
 
-// Where an overlay sits at timeline time t: its box, moved by its keyframes.
+// Where an overlay sits at timeline time t: its box, moved by its keyframes
+// (render.keyed builds the same path). A mosaic keeps its first key's size.
 export function boxAt(item, t) {
   const keys = item.keys;
   if (!keys.length) return {x: item.x, y: item.y, w: item.w, h: item.h};
   const local = t - item.start;
-  if (local <= keys[0].t) return {...keys[0]};
-  const last = keys[keys.length - 1];
-  if (local >= last.t) return {...last};
-  const after = keys.findIndex(key => key.t > local);
-  const a = keys[after - 1], b = keys[after];
-  const f = (local - a.t) / (b.t - a.t);
-  const mix = name => a[name] + (b[name] - a[name]) * f;
-  return {x: mix("x"), y: mix("y"), w: mix("w"), h: mix("h")};
+  let box;
+  if (local <= keys[0].t) box = {...keys[0]};
+  else if (local >= keys[keys.length - 1].t) box = {...keys[keys.length - 1]};
+  else {
+    const after = keys.findIndex(key => key.t > local);
+    const a = keys[after - 1], b = keys[after];
+    let f = (local - a.t) / (b.t - a.t);
+    if (item.ease) f = 3 * f * f - 2 * f * f * f;
+    const mix = name => a[name] + (b[name] - a[name]) * f;
+    box = {x: mix("x"), y: mix("y"), w: mix("w"), h: mix("h")};
+  }
+  if (item.type === "mosaic") { box.w = keys[0].w; box.h = keys[0].h; }
+  return box;
+}
+
+// The transition length on each cut, fitted into both clips (render.transition_lengths).
+export function transitionLengths() {
+  const clips = state.clips, lengths = [];
+  let after = 0;
+  for (let index = 0; index < clips.length - 1; index++) {
+    const transition = clips[index].transition;
+    if (!transition) { lengths.push(0); after = 0; continue; }
+    const d = Math.max(0, Math.min(transition.duration, 2 * (span(clips[index]) - after), 2 * span(clips[index + 1])));
+    lengths.push(d);
+    after = d - Math.floor(d / 2);
+  }
+  lengths.push(0);
+  return lengths;
+}
+
+// The transition showing at t: {index (the clip before the cut), start, d, cut, progress, type}.
+export function transitionAt(t, lengths = transitionLengths()) {
+  let cut = 0;
+  for (let index = 0; index < state.clips.length - 1; index++) {
+    cut += span(state.clips[index]);
+    const d = lengths[index];
+    if (!d) continue;
+    const start = cut - Math.floor(d / 2);
+    if (t >= start && t < start + d) {
+      return {index, start, d, cut, progress: (t - start) / d, type: state.clips[index].transition.type};
+    }
+  }
+  return null;
 }
 
 // An overlay's opacity at time t, with its fades.
@@ -217,7 +261,19 @@ function collapse(from, to) {
   }
   state.overlays = state.overlays.filter(item => item.end - item.start >= MIN_ITEM / 10);
   state.subtitles.items = state.subtitles.items.filter(item => item.end - item.start >= MIN_ITEM / 10);
-  for (const item of state.sounds) item.start = move(item.start);
+  state.sounds = state.sounds.flatMap(item => {
+    const end = item.start + item.length;
+    if (end <= from) return [item];
+    if (item.start >= to) return [{...item, start: item.start - removed}];
+    const before = item.start < from
+      ? {...item, length: from - item.start, fadeOut: 0}
+      : null;
+    const after = end > to
+      ? {...item, id: before ? newId() : item.id, start: from, length: end - to,
+        in: item.in + to - item.start, fadeIn: 0}
+      : null;
+    return [before, after].filter(Boolean);
+  });
   for (const item of state.markers) item.t = move(item.t);
 }
 
@@ -319,7 +375,10 @@ export function toEdit() {
 
 // Load a checked edit whose sources are named by `ids` (file key -> source id).
 export function loadEdit(edit, ids) {
-  const withSource = item => ({...item, id: newId(), ...(item.source ? {source: ids[item.source]} : {})});
+  const withSource = item => ({
+    ...item, id: newId(), ...(item.source ? {source: ids[item.source]} : {}),
+    ...(item.grade?.lut ? {grade: {...item.grade, lut: ids[item.grade.lut]}} : {}),
+  });
   state.canvas = edit.canvas;
   state.clips = edit.clips.map(withSource);
   state.overlays = edit.overlays.map(withSource);

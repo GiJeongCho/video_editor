@@ -4,6 +4,7 @@
 
 import {$, US, app, clock, element} from "./util.js";
 import {state} from "./model.js";
+import {TEXT_TEMPLATES} from "./text.js";
 
 const tabs = new Map();  // name -> {label, render}
 let current = "media";
@@ -73,6 +74,47 @@ function renderMedia(body) {
 }
 
 addTab("media", "미디어", renderMedia);
+
+export const panelActions = {};  // Filled by main.js: transition(type), filter(preset), text(template).
+
+function renderTransitions(body) {
+  body.append(element("p", {className: "hint", textContent:
+    "클립을 고른 뒤 누르면 그 클립에서 다음 클립으로 넘어갈 때 효과가 들어갑니다. 고른 클립이 없으면 재생 위치에서 가까운 컷에 넣습니다."}));
+  const grid = element("div", {className: "tile-grid"});
+  for (const [type, name] of Object.entries(panelActions.transitionNames ?? {})) {
+    grid.append(element("button", {type: "button", className: "tile", onclick: () => panelActions.transition(type)},
+                        element("span", {className: `tile-art transition-${type}`}),
+                        element("span", {textContent: name})));
+  }
+  body.append(grid);
+}
+
+function renderFilters(body) {
+  body.append(element("p", {className: "hint", textContent: "고른 클립(없으면 재생 위치의 클립)에 색감을 입힙니다. 세부 조정은 오른쪽 ‘색 보정’에서 합니다."}));
+  const grid = element("div", {className: "tile-grid"});
+  for (const [preset, name] of Object.entries(panelActions.presetNames ?? {})) {
+    grid.append(element("button", {type: "button", className: "tile", onclick: () => panelActions.filter(preset)},
+                        element("span", {className: `tile-art filter-${preset}`}),
+                        element("span", {textContent: name})));
+  }
+  body.append(grid);
+}
+
+addTab("transitions", "전환", renderTransitions);
+addTab("filters", "필터", renderFilters);
+addTab("text", "텍스트", body => {
+  const grid = element("div", {className: "tile-grid"});
+  for (const [key, {name, style}] of Object.entries(TEXT_TEMPLATES)) {
+    const sample = element("span", {textContent: "가나다", className: "tile-art text-sample"});
+    sample.style.color = style.color || "";
+    sample.style.backgroundColor = style.box || "";
+    sample.style.fontStyle = style.italic ? "italic" : "";
+    grid.append(element("button", {type: "button", className: "tile", disabled: !state.clips.length,
+                                  onclick: () => panelActions.text(key)},
+                        sample, element("span", {textContent: name})));
+  }
+  body.append(grid);
+});
 
 export function renderPanel() {
   const head = $("resource-tabs"), body = $("resources");

@@ -115,7 +115,7 @@ function drawBox(event) {
 // moves over time, else the overlay itself.
 export function editableBox(item) {
   if (!item.keys.length) return item;
-  const local = state.playhead - item.start;
+  const local = clamp(state.playhead - item.start, 0, item.end - item.start);
   let key = item.keys.find(each => Math.abs(each.t - local) < 1000);
   if (!key) {
     key = {t: local, ...boxAt(item, state.playhead)};
@@ -123,6 +123,16 @@ export function editableBox(item) {
     item.keys.sort((a, b) => a.t - b.t);
   }
   return key;
+}
+
+// Start (or extend) a moving overlay with a keyframe at the playhead.
+export function addKey(item) {
+  if (!item.keys.length) {
+    const local = clamp(state.playhead - item.start, 0, item.end - item.start);
+    item.keys.push({t: local, x: item.x, y: item.y, w: item.w, h: item.h});
+    return item.keys[0];
+  }
+  return editableBox(item);
 }
 
 layer.addEventListener("pointerdown", event => {
@@ -150,6 +160,7 @@ layer.addEventListener("pointerdown", event => {
       }
       box.w = w;
       box.h = h;
+      if (item.type === "mosaic") for (const key of item.keys) { key.w = w; key.h = h; }
     } else {
       box.x = clamp(origin.x + dx, 0, 1 - box.w);
       box.y = clamp(origin.y + dy, 0, 1 - box.h);

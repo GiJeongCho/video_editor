@@ -75,6 +75,7 @@ function renderLabels() {
   set("label-video", "영상", trackButton("🔇", "videoMuted", "원본 소리 끄기"));
   set("label-effects", "효과", trackButton("◌", "effectsHidden", "효과 숨기기"),
       trackButton("🔒", "effectsLocked", "효과 잠그기"));
+  set("label-captions", "자막", trackButton("◌", "captionsHidden", "자막 숨기기"));
   set("label-sounds", "소리", trackButton("🔇", "soundsMuted", "효과음 끄기"),
       trackButton("🔒", "soundsLocked", "효과음 잠그기"));
 }
@@ -142,6 +143,17 @@ export function renderTimeline() {
     effectLane.append(node);
   }
 
+  const captionLane = $("lane-captions");
+  captionLane.replaceChildren();
+  const captionRows = rows(state.subtitles.items, item => item.start, item => item.end);
+  for (const item of state.subtitles.items) {
+    const node = block("caption", "", item.id, item.start, item.end - item.start, item.text,
+                       `${item.text}\n${clock(item.start)} – ${clock(item.end)}`);
+    node.style.top = 3 + captionRows.placed.get(item.id) * ROW + "px";
+    edges(node, ["start", "end"]);
+    captionLane.append(node);
+  }
+
   const soundLane = $("lane-sounds");
   soundLane.replaceChildren();
   const soundRows = rows(state.sounds, item => item.start, item => item.start + item.length);
@@ -155,11 +167,13 @@ export function renderTimeline() {
   }
 
   for (const [lane, label, height] of [[effectLane, "label-effects", effectRows.count * ROW + 6],
+                                       [captionLane, "label-captions", captionRows.count * ROW + 6],
                                        [soundLane, "label-sounds", soundRows.count * SOUND_ROW + 6],
                                        [videoLane, "label-video", CLIP_HEIGHT + 8]]) {
     lane.style.height = $(label).style.height = height + "px";
   }
   effectLane.classList.toggle("muted-lane", state.tracks.effectsHidden);
+  captionLane.classList.toggle("muted-lane", state.tracks.captionsHidden);
   soundLane.classList.toggle("muted-lane", state.tracks.soundsMuted);
 
   const marked = $("marked"), single = state.marks.in ?? state.marks.out;
@@ -269,6 +283,7 @@ function snapPoints(skip) {
   for (const clip of state.clips) points.push(edge += span(clip));
   for (const marker of state.markers) points.push(marker.t);
   for (const item of state.overlays) if (!skip?.has(item.id)) points.push(item.start, item.end);
+  for (const item of state.subtitles.items) if (!skip?.has(item.id)) points.push(item.start, item.end);
   for (const item of state.sounds) if (!skip?.has(item.id)) points.push(item.start, item.start + item.length);
   return points;
 }
@@ -419,7 +434,7 @@ function dragItem(event, node, kind) {
     state.selection = {kind, id: item.id};
   }
   const edge = event.target.dataset.edge || "move";
-  const group = edge === "move" ? allSelected().filter(each => each.kind === "overlay" || each.kind === "sound")
+  const group = edge === "move" ? allSelected().filter(each => ["overlay", "caption", "sound"].includes(each.kind))
     : [{kind, item}];
   const origins = group.map(({item: each}) => ({...each}));
   const skip = new Set(group.map(({item: each}) => each.id));
@@ -432,18 +447,19 @@ function dragItem(event, node, kind) {
     let delta = (moveEvent.clientX - startX) / view.pps * US;
     const origin = origins[group.findIndex(each => each.item === item)];
     if (edge === "move") {
-      const first = kind === "overlay" ? origin.start : origin.start;
+      const first = origin.start;
       delta = snap(first + delta, skip) - first;
       const earliest = Math.min(...origins.map(each => each.start));
       delta = Math.max(delta, -earliest);
       group.forEach(({kind: each, item: target}, i) => {
         const was = origins[i];
         target.start = Math.round(clamp(was.start + delta, 0, Math.max(0, length - MIN_ITEM)));
-        if (each === "overlay") target.end = target.start + (was.end - was.start);
+        if (each !== "sound") target.end = target.start + (was.end - was.start);
       });
-    } else if (kind === "overlay") {
-      if (edge === "start") item.start = Math.round(clamp(snap(origin.start + delta, skip), 0, origin.end - MIN_ITEM));
-      else item.end = Math.round(clamp(snap(origin.end + delta, skip), origin.start + MIN_ITEM, length));
+    } else if (kind !== "sound") {
+      const minimum = Math.min(MIN_ITEM, origin.end - origin.start);
+      if (edge === "start") item.start = Math.round(clamp(snap(origin.start + delta, skip), 0, origin.end - minimum));
+      else item.end = Math.round(clamp(snap(origin.end + delta, skip), origin.start + minimum, length));
     } else if (edge === "end") {
       const end = snap(origin.start + origin.length + delta, skip);
       item.length = Math.round(clamp(end - origin.start, MIN_ITEM, state.sources[item.source].duration - item.in));

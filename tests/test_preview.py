@@ -157,8 +157,8 @@ def test_save_reopen_and_relink_a_moved_video(server, editor, browser, make_vide
     jump(page, 2)
     page.keyboard.press("s")
     page.click("#add-text")
-    page.fill("#inspector input[type=text]", "제목")
-    page.press("#inspector input[type=text]", "Enter")
+    page.fill("#inspector textarea", "제목")
+    page.locator("#inspector textarea").blur()
     assert "저장 안 됨" in page.inner_text("#filename")
 
     project_file = folder / "편집.vedit"
@@ -221,8 +221,8 @@ def test_text_caption_exports_from_the_page(editor, make_video, grab, tmp_path):
     page = editor(source)
     jump(page, 0)
     page.click("#add-text")
-    page.fill("#inspector input[type=text]", "안녕하세요")
-    page.press("#inspector input[type=text]", "Enter")
+    page.fill("#inspector textarea", "안녕하세요")
+    page.locator("#inspector textarea").blur()
     assert page.inner_text("#lane-effects .item") == "“안녕하세요”"
     page.click("#export")
     page.wait_for_function(

@@ -5,10 +5,14 @@ waveform peaks, and single frames (freeze frames, snapshots).
 from array import array
 from collections import OrderedDict
 import hashlib
+import re
 import subprocess
+import tempfile
 import threading
+from pathlib import Path
 
-from media import ffmpeg_tool, seconds
+from jobs import run_ffmpeg
+from media import TIMEBASE, ffmpeg_tool, seconds
 
 
 PEAK_RATE = 100          # Waveform buckets per second.
@@ -67,6 +71,40 @@ def peaks(path, audio_index):
     if process.returncode != 0:
         raise subprocess.CalledProcessError(process.returncode, "ffmpeg")
     return bytes(result)
+
+
+def silences(project, threshold, minimum, workspace, job):
+    """Detect quiet ranges in the audio mix, expressed in edit time."""
+    from derive import part
+    from render import render_audio
+
+    ranges, start = [], None
+    total = project["total"]
+
+    def collect(line):
+        nonlocal start
+        match = re.search(r"silence_(start|end):\s*([+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?)", line)
+        if match:
+            kind, value = match.groups()
+            time = max(0, min(total, round(float(value) * TIMEBASE)))
+            if kind == "start":
+                start = time
+            elif start is not None:
+                if time > start:
+                    ranges.append({"start": start, "end": time})
+                start = None
+
+    with tempfile.TemporaryDirectory(prefix="silence-", dir=workspace) as directory:
+        audio = Path(directory) / "timeline.wav"
+        render_audio(project, audio, part(job, 0, 0.8))
+        run_ffmpeg([ffmpeg_tool("ffmpeg"), "-hide_banner", "-nostdin", "-i", str(audio),
+                    "-af", f"silencedetect=noise={threshold}dB:d={minimum}", "-f", "null", "-"],
+                   total, part(job, 0.8, 0.2), on_log=collect)
+    if start is not None and start < total:
+        ranges.append({"start": start, "end": total})
+    if len(ranges) > 5000:
+        raise ValueError("무음 구간이 너무 많습니다. 최소 무음 길이를 늘리세요.")
+    return {"ranges": ranges}
 
 
 def cache_key(path, *extra):

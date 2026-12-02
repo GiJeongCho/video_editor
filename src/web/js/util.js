@@ -5,6 +5,20 @@ export const US = 1_000_000;
 export const $ = id => document.getElementById(id);
 export const clamp = (value, low, high) => Math.min(Math.max(value, low), high);
 
+const roundHalfEven = value => {
+  const floor = Math.floor(value), rest = value - floor;
+  return rest > 0.5 || (rest === 0.5 && floor % 2) ? floor + 1 : floor;
+};
+
+// Match the even pixel grid of the FFmpeg compositor (render.pixel_box).
+export function pixelBox(box, width, height) {
+  const x = Math.min(roundHalfEven(box.x * width / 2) * 2, width - 2);
+  const y = Math.min(roundHalfEven(box.y * height / 2) * 2, height - 2);
+  const w = Math.min(Math.max(2, roundHalfEven(box.w * width / 2) * 2), width - x);
+  const h = Math.min(Math.max(2, roundHalfEven(box.h * height / 2) * 2), height - y);
+  return {x, y, w, h};
+}
+
 // Late-bound calls between modules (set up by main.js), so modules need not
 // import each other in a circle.
 export const app = {

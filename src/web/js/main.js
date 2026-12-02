@@ -9,12 +9,17 @@ import {engine, forgetClipFrame, pause, play, renderFrame, seek, setRate, setupP
         shuttleBack, stopReverse, syncMedia, togglePlay} from "./playback.js";
 import {isDrawing, layoutStage, renderLayer, startDrawing, stopDrawing, updateLayer} from "./stage.js";
 import {renderTimeline, setZoom, showItem, updatePlayhead, view} from "./timeline.js";
-import {actions as inspectorActions, renderInspector} from "./inspector.js";
+import {TRANSITION_NAMES, actions as inspectorActions, renderInspector} from "./inspector.js";
+import {PRESET_NAMES} from "./grade.js";
+import {watchJob} from "./jobs.js";
+import {panelActions} from "./panels.js";
 import {dirty, offerRestore, openFile, openProject, pickFile, renderTitle, restoreAutosave,
         saveProject, scheduleAutosave} from "./project.js";
-import {exportVideo} from "./jobs.js";
+import {exportVideo, openExportOptions} from "./jobs.js";
 import {renderPanel} from "./panels.js";
-import {textWidth} from "./text.js";
+import {TEXT_TEMPLATES, textWidth} from "./text.js";
+import "./captions.js";
+import "./audio.js";
 
 let engineReady = false, busy = false, shownClips = "", showFrames = false;
 
@@ -84,11 +89,15 @@ function renderControls() {
   enable("save-as", idle && has);
   enable("add-video", idle && has);
   enable("export", engineReady && has);
+  enable("export-options", engineReady && has);
   for (const id of ["split", "mark-in", "mark-out", "add-mosaic", "add-text", "play", "add-marker", "add-color"]) {
     enable(id, has && !busy);
   }
   enable("add-image", idle && has);
   enable("add-sound", idle && has);
+  enable("add-pip", idle && has);
+  enable("add-shape", has && !busy);
+  enable("canvas-settings", has && !busy);
   const clip = state.clips.length ? state.clips[locate(state.playhead).index] : null;
   enable("freeze", idle && Boolean(clip && isVideo(clip)));
   const chosen = state.selection?.kind === "clip" ? selected() : null;
@@ -285,10 +294,11 @@ function toggleMosaicDraw() {
   startDrawing(box => addOverlay("mosaic", {...box, style: "pixel", strength: 50, shape: "rect"}));
 }
 
-function addText() {
-  const h = 0.09, item = newOverlay("text", {text: "텍스트", color: "#ffffff"});
+function addText(template = "plain") {
+  const {h, y, style} = TEXT_TEMPLATES[template];
+  const item = newOverlay("text", {text: "텍스트", ...style});
   const w = textWidth(item, h);
-  addOverlay("text", {text: "텍스트", color: "#ffffff", x: (1 - w) / 2, y: 0.8, w, h});
+  addOverlay("text", {text: "텍스트", ...style, x: (1 - w) / 2, y, w, h});
 }
 
 function insertClipAt(at, clip) {
@@ -399,10 +409,12 @@ const importDialog = () => withBusy(async () => {
 });
 
 // Files dropped from Explorer: the browser hides their paths, so copy them in.
-function upload(file) {
+function upload(file, recorded = false) {
   return new Promise((resolve, reject) => {
     const request = new XMLHttpRequest();
-    request.open("POST", "/api/upload?name=" + encodeURIComponent(file.name));
+    const query = new URLSearchParams({name: file.name});
+    if (recorded) query.set("recorded", "1");
+    request.open("POST", "/api/upload?" + query);
     request.upload.onprogress = event => {
       if (event.lengthComputable) setStatus(`${file.name} 가져오는 중… ${Math.round(event.loaded / event.total * 100)}%`);
     };
@@ -434,6 +446,175 @@ async function importFiles(files, lane = null, at = 0) {
   if (lane || !state.clips.length) for (const info of opened) placeSource(info.id, lane, at);
   setStatus(`${opened.map(info => info.name).join(", ")}을(를) 가져왔습니다. 끌어 놓은 파일은 복사본으로 보관합니다.`);
 }
+
+async function saveNarration(file, at, first) {
+  const info = await upload(file, true);
+  if (state.clips[0]?.id !== first) {
+    setStatus("녹음 파일을 저장했습니다 · " + info.path);
+    return;
+  }
+  state.sources[info.id] = info;
+  addToBin(info);
+  addSoundAt(info, at);
+  setStatus("내레이션을 소리 트랙에 넣었습니다.");
+}
+
+function addShape() {
+  const {width, height} = outputSize();
+  const w = 0.25, h = Math.min(0.6, w * width / height * 0.6);
+  addOverlay("shape", {shape: "rect", color: "#ffdd00", fill: false, thickness: 6, x: (1 - w) / 2, y: (1 - h) / 2, w, h});
+}
+
+// Another video over the picture (picture-in-picture; green screen with the colour key).
+const addPip = () => withBusy(async () => {
+  const path = await pickFile("video");
+  if (!path) return;
+  const info = await openFile("video", path);
+  addToBin(info);
+  placeSource(info.id, "lane-effects", state.playhead);
+});
+
+// The clip a panel action applies to: the selected one, else the one at the playhead.
+function targetClip() {
+  if (state.selection?.kind === "clip") return selected();
+  const spot = locate(state.playhead);
+  return spot ? state.clips[spot.index] : null;
+}
+
+function applyTransition(type) {
+  let clip = state.selection?.kind === "clip" ? selected() : null;
+  if (!clip) {  // The cut nearest the playhead.
+    let best = null, start = 0;
+    state.clips.slice(0, -1).forEach(each => {
+      start += span(each);
+      if (!best || Math.abs(start - state.playhead) < best[0]) best = [Math.abs(start - state.playhead), each];
+    });
+    clip = best?.[1];
+  }
+  if (!clip || state.clips.indexOf(clip) === state.clips.length - 1) {
+    setStatus("전환은 두 클립 사이에 들어갑니다. 먼저 분할(S)하거나 다른 클립을 넣으세요.");
+    return;
+  }
+  change(() => {
+    clip.transition = {type, duration: clip.transition?.duration ?? 500_000};
+    state.selection = {kind: "clip", id: clip.id};
+    state.picked = [];
+  });
+  const cut = clipStart(state.clips.indexOf(clip)) + span(clip);
+  app.seek(Math.max(0, cut - 600_000));
+  setStatus(`‘${TRANSITION_NAMES[type]}’ 전환을 넣었습니다. 길이는 오른쪽 ‘전환’에서 바꿉니다.`);
+}
+
+function applyFilter(preset) {
+  const clip = targetClip();
+  if (!clip || clip.kind === "color") return;
+  change(() => {
+    clip.grade.preset = preset;
+    state.selection = {kind: "clip", id: clip.id};
+    state.picked = [];
+  });
+}
+
+const pickLut = () => withBusy(async () => {
+  const clip = state.selection?.kind === "clip" ? selected() : null;
+  if (!clip) return;
+  const path = await pickFile("lut");
+  if (!path) return;
+  const info = await openFile("lut", path);
+  change(() => { clip.grade.lut = info.id; });
+});
+
+// Reverse or steady a clip with a copy the server makes in the background.
+async function deriveClip(op) {
+  const clip = state.selection?.kind === "clip" ? selected() : null;
+  if (!clip || !isVideo(clip)) return;
+  const source = state.sources[clip.source];
+  if (op === "reverse" && source.derived === "reverse") {  // Back to the original, forwards.
+    const original = Object.values(state.sources).find(info => info.path === source.path && !info.derived)
+      ?? await openFile("video", source.path);
+    change(() => {
+      const length = source.duration;
+      [clip.in, clip.out] = [length - clip.out, length - clip.in];
+      clip.source = original.id;
+    });
+    return;
+  }
+  try {
+    const job = await post("/api/derive", {source: clip.source, op});
+    setStatus(op === "reverse" ? "거꾸로 재생되는 사본을 만드는 중입니다… (오른쪽 아래 진행 상황)"
+      : "흔들림을 보정하는 중입니다… 영상 길이에 따라 몇 분 걸립니다.");
+    watchJob(job, {
+      onDone: done => {
+        const info = done.result;
+        state.sources[info.id] = info;
+        change(() => {
+          addToBin(info);
+          const target = state.clips.find(each => each.id === clip.id);
+          if (!target) return;
+          if (op === "reverse") {
+            const length = info.duration;
+            [target.in, target.out] = [Math.max(0, length - target.out), Math.min(length, length - target.in)];
+          }
+          target.source = info.id;
+        });
+        setStatus(op === "reverse" ? "역재생을 적용했습니다." : "흔들림 보정을 적용했습니다.");
+      },
+      onFail: failed => setStatus("만들지 못했습니다 · " + failed.error),
+    });
+  } catch (error) {
+    setStatus(error.message);
+  }
+}
+
+const CANVAS_RATES = {"23.976": 24000 / 1001, "29.97": 30000 / 1001, "59.94": 60000 / 1001};
+
+function openCanvasDialog() {
+  const {width, height} = outputSize();
+  const canvas = state.canvas;
+  const preset = canvas ? `${canvas.width}x${canvas.height}` : "auto";
+  $("canvas-preset").value = [...$("canvas-preset").options].some(option => option.value === preset) ? preset : "custom";
+  $("canvas-width").value = width;
+  $("canvas-height").value = height;
+  const rate = canvas ? Object.entries(CANVAS_RATES).find(([, value]) => Math.abs(value - canvas.fps) < 0.01)?.[0]
+    ?? String(canvas.fps) : "auto";
+  $("canvas-fps").value = [...$("canvas-fps").options].some(option => option.value === rate) ? rate : "auto";
+  $("canvas-background").value = canvas?.background ?? "#000000";
+  $("canvas-dialog").showModal();
+}
+
+$("canvas-preset").addEventListener("change", () => {
+  const [width, height] = $("canvas-preset").value.split("x").map(Number);
+  if (width) { $("canvas-width").value = width; $("canvas-height").value = height; }
+});
+
+$("canvas-dialog").addEventListener("close", () => {
+  if ($("canvas-dialog").returnValue !== "apply") return;
+  const preset = $("canvas-preset").value, fps = $("canvas-fps").value;
+  const background = $("canvas-background").value;
+  if (preset === "auto" && fps === "auto" && background === "#000000") {
+    change(() => { state.canvas = null; });
+    return;
+  }
+  const even = value => Math.max(16, Math.min(8192, Math.round(Number(value) / 2) * 2));
+  const first = state.clips.find(clip => isVideo(clip));
+  const sourceFps = first ? 1_000_000 / state.sources[first.source].frame : 30;
+  const {width, height} = outputSize();
+  change(() => {
+    state.canvas = {
+      width: preset === "auto" ? width : even($("canvas-width").value),
+      height: preset === "auto" ? height : even($("canvas-height").value),
+      fps: fps === "auto" ? Math.round(sourceFps * 1000) / 1000 : (CANVAS_RATES[fps] ?? Number(fps)),
+      background,
+    };
+  });
+  setStatus("화면 설정을 바꿨습니다. 크기가 다른 영상은 각 클립의 ‘화면 맞춤’대로 들어갑니다.");
+});
+
+// Hooks for tests: build edits directly and redraw.
+window.__editorModel = {newClip, newOverlay, newSound, refresh, change};
+
+Object.assign(panelActions, {transition: applyTransition, filter: applyFilter, text: addText,
+                             transitionNames: TRANSITION_NAMES, presetNames: PRESET_NAMES});
 
 // Hold the picture at the playhead for two seconds.
 const freezeFrame = () => withBusy(async () => {
@@ -543,12 +724,12 @@ Object.assign(app, {
   renderFrame: () => { renderFrameState(); },
   seek: t => { seek(t); renderFrameState(); renderControls(); },
   pause, isBusy: () => busy, engineReady: () => engineReady,
-  placeSource, importFiles, importDialog, toggleTrack,
+  placeSource, importFiles, importDialog, toggleTrack, saveNarration,
 });
 
 Object.assign(inspectorActions, {split: splitAtPlayhead, copy: copySelection, cut: cutSelection,
                                  remove: deleteSelection, freeze: freezeFrame, detach: detachAudio,
-                                 duplicate, markerColors: MARKER_COLORS});
+                                 duplicate, markerColors: MARKER_COLORS, derive: deriveClip, pickLut});
 
 // ---------- buttons and keys ----------
 
@@ -557,11 +738,12 @@ const actions = {
   "add-video": () => addVideo(() => pickFile("video")),
   split: splitAtPlayhead, delete: deleteSelection, copy: copySelection, paste,
   "mark-in": () => setMark("in"), "mark-out": () => setMark("out"), "delete-range": deleteMarked,
-  "add-marker": addMarker, "add-mosaic": toggleMosaicDraw, "add-image": addImage, "add-text": addText,
+  "add-marker": addMarker, "add-mosaic": toggleMosaicDraw, "add-image": addImage, "add-text": () => addText(),
   "add-sound": addSound, freeze: freezeFrame, "add-color": addColorClip, "detach-audio": detachAudio,
+  "add-shape": addShape, "add-pip": addPip, "canvas-settings": openCanvasDialog,
   "zoom-in": () => setZoom(1.5), "zoom-out": () => setZoom(1 / 1.5), "zoom-fit": () => setZoom(null),
   snap: () => { view.snap = !view.snap; renderControls(); },
-  play: togglePlay, undo, redo, export: exportVideo, help: showHelp,
+  play: togglePlay, undo, redo, export: () => exportVideo(), "export-options": openExportOptions, help: showHelp,
   "open-project": openProject, "open-project-empty": openProject, restore: restoreAutosave,
   "save-project": () => saveProject(false), "save-as": () => saveProject(true),
   time: () => { showFrames = !showFrames; renderTime(); },

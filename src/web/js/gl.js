@@ -7,6 +7,7 @@
 // that read the frame so far sample the previous framebuffer at the same pixel.
 
 import {hexToRgb} from "./util.js";
+import {LUT_SIZE, gradeTable, isNeutral} from "./grade.js";
 
 const VERTEX = `#version 300 es
 uniform vec4 uRect;
@@ -28,16 +29,123 @@ vec2 framePoint() { return vec2(gl_FragCoord.x / uSize.x, 1.0 - gl_FragCoord.y /
 vec2 bufferPoint(vec2 p) { return vec2(p.x, 1.0 - p.y); }
 `;
 
-// One clip picture into its rectangle; a solid colour when uMode is 1.
-const CLIP = HEADER + `
-uniform sampler2D uTex;
-uniform vec4 uSrc;
-uniform int uMode;
+// A solid colour (bars, colour clips, fades with blending).
+const SOLID = HEADER + `
 uniform vec4 uColor;
+void main() { outColor = uColor; }`;
+
+// One clip, the whole frame per pixel, in render.py's order: zoom (or Ken
+// Burns) picks the point of the fitted frame; inside the picture the source
+// is cropped, flipped, and turned back to its own pixel, then graded and
+// sharpened; outside it the bars or the blurred fill; then vignette and fade.
+const CLIP = HEADER + `
+precision highp sampler3D;
+uniform sampler2D uTex;
+uniform sampler2D uFill;
+uniform sampler3D uGrade;
+uniform sampler3D uLut;
+uniform int uKind;        // 0 picture, 1 colour
+uniform vec3 uColor;      // colour clip, or the bars
+uniform int uBlurFill;
+uniform vec4 uPicture;    // where the fitted picture sits in the frame (uRect is the quad's)
+uniform vec4 uSrc;        // the kept part of the source (crop), in source UV
+uniform ivec3 uTurn;      // flipH, flipV, quarter turns clockwise
+uniform vec3 uZoom;       // zoom, pan x, pan y (-1..1)
+uniform int uUseGrade;
+uniform int uUseLut;
+uniform float uLutSize;
+uniform float uSharpen;
+uniform vec2 uTexel;
+uniform float uVignette;
+uniform float uFade;
+const float GRADE_SIZE = ${LUT_SIZE}.0;
+vec3 table(sampler3D lut, vec3 c, float size) {
+  return texture(lut, c * ((size - 1.0) / size) + 0.5 / size).rgb;
+}
+vec2 sourcePoint(vec2 local) {
+  if (uTurn.z == 1) local = vec2(local.y, 1.0 - local.x);
+  else if (uTurn.z == 2) local = vec2(1.0 - local.x, 1.0 - local.y);
+  else if (uTurn.z == 3) local = vec2(1.0 - local.y, local.x);
+  if (uTurn.x == 1) local.x = 1.0 - local.x;
+  if (uTurn.y == 1) local.y = 1.0 - local.y;
+  return uSrc.xy + local * uSrc.zw;
+}
+vec3 picture(vec2 uv) {
+  vec3 c = texture(uTex, uv).rgb;
+  if (uUseGrade == 1) c = table(uGrade, c, GRADE_SIZE);
+  if (uUseLut == 1) c = table(uLut, c, uLutSize);
+  return c;
+}
 void main() {
-  if (uMode == 1) { outColor = uColor; return; }
-  outColor = vec4(texture(uTex, uSrc.xy + vLocal * uSrc.zw).rgb, 1.0);
+  vec2 p = framePoint();
+  vec2 q = p / uZoom.x + (1.0 - 1.0 / uZoom.x) * (uZoom.yz + 1.0) * 0.5;
+  vec3 c;
+  if (uKind == 1) {
+    c = uColor;
+  } else {
+    vec2 local = (q - uPicture.xy) / uPicture.zw;
+    if (any(lessThan(local, vec2(0.0))) || any(greaterThan(local, vec2(1.0)))) {
+      c = uBlurFill == 1 ? texture(uFill, vec2(q.x, 1.0 - q.y)).rgb : uColor;
+    } else {
+      vec2 uv = sourcePoint(local);
+      c = picture(uv);
+      if (uSharpen > 0.0) {
+        vec3 around = vec3(0.0);
+        for (int i = -2; i <= 2; i++) for (int j = -2; j <= 2; j++) around += picture(uv + vec2(float(i), float(j)) * uTexel);
+        c = clamp(c + uSharpen * (c - around / 25.0), 0.0, 1.0);
+      }
+    }
+  }
+  if (uVignette > 0.0) {
+    float radius = length((p - 0.5) * 2.0) / sqrt(2.0);
+    c *= 1.0 - uVignette / 100.0 * 0.9 * pow(clamp((radius - 0.3) / 0.7, 0.0, 1.0), 1.6);
+  }
+  outColor = vec4(c * uFade, 1.0);
 }`;
+
+// Two clips across a cut, as FFmpeg's xfade draws them; progress P runs 1 -> 0.
+const TRANSITION = HEADER + `
+uniform sampler2D uA;
+uniform sampler2D uB;
+uniform int uType;
+uniform float uP;
+uniform vec2 uFrame;  // output size in pixels
+float smooth01(float edge0, float edge1, float x) {
+  float t = clamp((x - edge0) / (edge1 - edge0), 0.0, 1.0);
+  return t * t * (3.0 - 2.0 * t);
+}
+vec3 mixf(vec3 a, vec3 b, float m) { return a * m + b * (1.0 - m); }
+vec3 at(sampler2D tex, vec2 px) { return texture(tex, vec2(px.x / uFrame.x, 1.0 - px.y / uFrame.y)).rgb; }
+void main() {
+  vec2 px = framePoint() * uFrame;
+  vec3 a = at(uA, px), b = at(uB, px);
+  float P = uP, W = uFrame.x, H = uFrame.y;
+  vec3 c = a;
+  if (uType == 0) c = mixf(a, b, P);
+  else if (uType == 1 || uType == 2) {
+    vec3 bg = uType == 1 ? vec3(0.0) : vec3(1.0);
+    c = mixf(mixf(a, bg, smooth01(0.8, 1.0, P)), mixf(bg, b, smooth01(0.2, 1.0, P)), P);
+  }
+  else if (uType == 3) c = px.x > W * P ? b : a;
+  else if (uType == 4) c = px.x > W * (1.0 - P) ? a : b;
+  else if (uType == 5) c = px.y > H * P ? b : a;
+  else if (uType == 6) c = px.y > H * (1.0 - P) ? a : b;
+  else if (uType == 7 || uType == 8) {
+    float zx = (uType == 7 ? -P * W : P * W) + px.x;
+    float zz = mod(zx, W);
+    vec2 from = vec2(zz, px.y);
+    c = (zx >= 0.0 && zx < W) ? at(uB, from) : at(uA, from);
+  }
+  else if (uType == 9 || uType == 10) {
+    float z = length(vec2(W, H) * 0.5);
+    float shift = ((uType == 9 ? P : 1.0 - P) - 0.5) * 3.0;
+    float m = smooth01(0.0, 1.0, length(px - vec2(W, H) * 0.5) / z + shift);
+    c = uType == 9 ? mixf(a, b, m) : mixf(b, a, m);
+  }
+  outColor = vec4(c, 1.0);
+}`;
+export const TRANSITION_TYPES = ["fade", "fadeblack", "fadewhite", "wipeleft", "wiperight", "wipeup",
+                                 "wipedown", "slideleft", "slideright", "circleopen", "circleclose"];
 
 // Copy a framebuffer, scaled when it is smaller (the blurred fill).
 const COPY = HEADER + `
@@ -54,7 +162,8 @@ vec3 blendWith(vec3 base, vec3 top, int mode) {
   return top;
 }`;
 
-// A picture, caption, or video box over the frame so far.
+// A picture, caption, or video box over the frame so far; a key colour drops
+// out like FFmpeg's colorkey, and despill takes the spill out of what is left.
 const LAYER = HEADER + BLEND_FUNCTIONS + `
 uniform sampler2D uBase;
 uniform sampler2D uTex;
@@ -78,6 +187,10 @@ void main() {
     float keep = uKeyAmount.y > 0.0 ? clamp((distance - uKeyAmount.x) / uKeyAmount.y, 0.0, 1.0)
                                      : step(uKeyAmount.x, distance);
     alpha *= keep;
+    vec3 spill = top.rgb;
+    if (uKey.b > uKey.g) spill.b -= max(spill.b - (spill.r * 0.5 + spill.g * 0.5), 0.0);
+    else spill.g -= max(spill.g - (spill.r * 0.5 + spill.b * 0.5), 0.0);
+    top.rgb = spill;
   }
   outColor = vec4(mix(base, blendWith(base, top.rgb, uBlend), alpha * uAlpha), 1.0);
 }`;
@@ -176,10 +289,44 @@ export function createCompositor(canvas) {
     return {program, uniforms};
   }
 
-  const programs = {clip: compile(CLIP), copy: compile(COPY), layer: compile(LAYER),
-                    cells: compile(CELLS), mosaic: compile(MOSAIC), blur: compile(BLUR)};
+  const programs = {clip: compile(CLIP), solid: compile(SOLID), copy: compile(COPY), layer: compile(LAYER),
+                    cells: compile(CELLS), mosaic: compile(MOSAIC), blur: compile(BLUR),
+                    transition: compile(TRANSITION)};
+
+  // 3D colour tables: the clip's grade, and LUT files the user opened.
+  function newTable() {
+    gl.activeTexture(gl.TEXTURE7);
+    const table = gl.createTexture();
+    gl.bindTexture(gl.TEXTURE_3D, table);
+    for (const [key, value] of [[gl.TEXTURE_MIN_FILTER, gl.LINEAR], [gl.TEXTURE_MAG_FILTER, gl.LINEAR],
+                                [gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE], [gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE],
+                                [gl.TEXTURE_WRAP_R, gl.CLAMP_TO_EDGE]]) gl.texParameteri(gl.TEXTURE_3D, key, value);
+    return table;
+  }
+  const tables = new Map();  // key -> {table, size}
+  function tableFor(key, size, data) {
+    let entry = tables.get(key);
+    if (!entry) {
+      gl.activeTexture(gl.TEXTURE7);
+      entry = {table: newTable(), size};
+      gl.bindTexture(gl.TEXTURE_3D, entry.table);
+      gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1);
+      gl.texImage3D(gl.TEXTURE_3D, 0, gl.RGBA8, size, size, size, 0, gl.RGBA, gl.UNSIGNED_BYTE, data());
+      tables.set(key, entry);
+      if (tables.size > 64) {
+        const [oldest] = tables.keys();
+        gl.deleteTexture(tables.get(oldest).table);
+        tables.delete(oldest);
+      }
+    }
+    return entry;
+  }
+  const empty3d = newTable();
+  gl.bindTexture(gl.TEXTURE_3D, empty3d);
+  gl.texImage3D(gl.TEXTURE_3D, 0, gl.RGBA8, 1, 1, 1, 0, gl.RGBA, gl.UNSIGNED_BYTE, new Uint8Array(4));
 
   function newTexture(filter = gl.LINEAR) {
+    gl.activeTexture(gl.TEXTURE7);  // Never disturb what a pass has bound on its units.
     const texture = gl.createTexture();
     gl.bindTexture(gl.TEXTURE_2D, texture);
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, filter);
@@ -217,6 +364,7 @@ export function createCompositor(canvas) {
     for (const target of Object.values(targets)) freeTarget(target);
     const small = [Math.max(2, Math.ceil(width / SMALL)), Math.max(2, Math.ceil(height / SMALL))];
     targets = {a: newTarget(width, height), b: newTarget(width, height), temp: newTarget(width, height),
+               clipA: newTarget(width, height), clipB: newTarget(width, height),
                smallA: newTarget(...small), smallB: newTarget(...small)};
   }
 
@@ -228,6 +376,8 @@ export function createCompositor(canvas) {
       textures.set(key, entry);
     }
     if (version === undefined || entry.version !== version) {
+      // Upload on a unit no pass samples from, so the textures a pass has bound stay put.
+      gl.activeTexture(gl.TEXTURE7);
       gl.bindTexture(gl.TEXTURE_2D, entry.texture);
       gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, false);
       gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, false);
@@ -260,23 +410,13 @@ export function createCompositor(canvas) {
     return program.uniforms;
   }
 
-  function bind(unit, location, textureObject) {
+  function bind(unit, location, textureObject, kind = gl.TEXTURE_2D) {
     gl.activeTexture(gl.TEXTURE0 + unit);
-    gl.bindTexture(gl.TEXTURE_2D, textureObject);
+    gl.bindTexture(kind, textureObject);
     gl.uniform1i(location, unit);
   }
 
   const draw = () => gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
-
-  // Where a source of size sw x sh lands on a W x H frame: fit inside or fill.
-  function placement(sw, sh, width, height, mode) {
-    const scale = mode === "fill" ? Math.max(width / sw, height / sh) : Math.min(width / sw, height / sh);
-    const w = sw * scale / width, h = sh * scale / height;
-    if (mode === "fill") {  // Crop the source instead of drawing outside the frame.
-      return {rect: [0, 0, 1, 1], src: [(1 - 1 / w) / 2, (1 - 1 / h) / 2, 1 / w, 1 / h]};
-    }
-    return {rect: [(1 - w) / 2, (1 - h) / 2, w, h], src: [0, 0, 1, 1]};
-  }
 
   function blurPass(source, destination, box, dir, sigma, final, base, ellipse = false) {
     const u = use("blur", destination);
@@ -290,53 +430,71 @@ export function createCompositor(canvas) {
     draw();
   }
 
-  // Draw one clip (with its bars, blurred fill, and fade) into `target`.
+  // Where a picture of sw x sh lands when brought to the frame (fractions).
+  function placement(sw, sh, width, height, mode) {
+    const scale = mode === "fill" ? Math.max(width / sw, height / sh) : Math.min(width / sw, height / sh);
+    const w = sw * scale / width, h = sh * scale / height;
+    return [(1 - w) / 2, (1 - h) / 2, w, h];
+  }
+
+  // Draw one clip (bars or blurred fill, grade, transform, zoom, vignette, fade) into `target`.
   function drawClip(clip, frame, target) {
-    const [r, g, b] = hexToRgb(frame.background);
-    gl.bindFramebuffer(gl.FRAMEBUFFER, target.framebuffer);
-    gl.viewport(0, 0, target.width, target.height);
-    gl.clearColor(r, g, b, 1);
-    gl.clear(gl.COLOR_BUFFER_BIT);
-    if (clip.kind === "color") {
-      const u = use("clip", target);
-      gl.uniform1i(u.uMode, 1);
-      gl.uniform4f(u.uColor, ...hexToRgb(clip.color), 1);
-      draw();
-    } else if (clip.source) {
-      const tex = texture(clip.key, clip.source, clip.version);
-      const same = Math.abs(clip.width / clip.height - frame.width / frame.height) < 1e-6
-        && clip.width === frame.width;
-      if (clip.fit === "blur" && !same) {
-        const {rect, src} = placement(clip.width, clip.height, frame.width, frame.height, "fill");
-        let u = use("clip", targets.smallA, rect);
-        gl.uniform1i(u.uMode, 0);
-        gl.uniform4f(u.uSrc, ...src);
-        bind(0, u.uTex, tex);
-        draw();
-        const sigma = frame.height * 0.04 * targets.smallA.height / frame.height;
-        blurPass(targets.smallA, targets.smallB, [0, 0, 1, 1], [1, 0], sigma, false);
-        blurPass(targets.smallB, targets.smallA, [0, 0, 1, 1], [0, 1], sigma, false);
-        u = use("copy", target);
-        bind(0, u.uBase, targets.smallA.texture);
-        draw();
-      }
-      const {rect, src} = same ? {rect: [0, 0, 1, 1], src: [0, 0, 1, 1]}
-        : placement(clip.width, clip.height, frame.width, frame.height, clip.fit === "fill" ? "fill" : "fit");
-      const u = use("clip", target, rect);
-      gl.uniform1i(u.uMode, 0);
-      gl.uniform4f(u.uSrc, ...src);
-      bind(0, u.uTex, tex);
-      draw();
+    const background = hexToRgb(frame.background);
+    let tex = null, size = [frame.width, frame.height], src = [0, 0, 1, 1], turn = [0, 0, 0];
+    if (clip.kind !== "color") {
+      if (!clip.source) return;
+      tex = texture(clip.key, clip.source, clip.version);
+      const transform = clip.transform, crop = transform.crop;
+      src = [crop.l, crop.t, 1 - crop.l - crop.r, 1 - crop.t - crop.b];
+      size = [clip.width * src[2], clip.height * src[3]];
+      turn = [transform.flipH ? 1 : 0, transform.flipV ? 1 : 0, transform.rotate / 90];
+      if (turn[2] % 2) size = [size[1], size[0]];
     }
-    if (clip.fade < 1) {  // Fade towards black: the whole frame, bars included.
-      const u = use("clip", target);
-      gl.enable(gl.BLEND);
-      gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
-      gl.uniform1i(u.uMode, 1);
-      gl.uniform4f(u.uColor, 0, 0, 0, 1 - clip.fade);
-      draw();
-      gl.disable(gl.BLEND);
+    const same = Math.round(size[0]) === frame.width && Math.round(size[1]) === frame.height;
+    const fit = clip.fit === "fill" ? "fill" : "fit";
+    const rect = same ? [0, 0, 1, 1] : placement(size[0], size[1], frame.width, frame.height, fit);
+    const blurFill = clip.kind !== "color" && clip.fit === "blur" && !same;
+    if (blurFill) {  // The blurred fill, at 1/8 size, sampled by the clip pass.
+      const fill = placement(size[0], size[1], frame.width, frame.height, "fill");
+      gl.bindFramebuffer(gl.FRAMEBUFFER, targets.smallA.framebuffer);
+      gl.clearColor(...background, 1);
+      gl.clear(gl.COLOR_BUFFER_BIT);
+      clipPass(targets.smallA, {...clip, vignette: 0, fade: 1}, tex, fill, src, turn, background, false,
+               [1, 0, 0]);
+      const sigma = frame.height * 0.04 * targets.smallA.height / frame.height;
+      blurPass(targets.smallA, targets.smallB, [0, 0, 1, 1], [1, 0], sigma, false);
+      blurPass(targets.smallB, targets.smallA, [0, 0, 1, 1], [0, 1], sigma, false);
     }
+    clipPass(target, clip, tex, rect, src, turn, background, blurFill, clip.zoom ?? [1, 0, 0]);
+  }
+
+  function clipPass(target, clip, tex, rect, src, turn, background, blurFill, zoom) {
+    const u = use("clip", target);
+    const grade = clip.grade;
+    gl.uniform1i(u.uKind, clip.kind === "color" ? 1 : 0);
+    gl.uniform3f(u.uColor, ...(clip.kind === "color" ? hexToRgb(clip.color) : background));
+    gl.uniform1i(u.uBlurFill, blurFill ? 1 : 0);
+    gl.uniform4f(u.uPicture, ...rect);
+    gl.uniform4f(u.uSrc, ...src);
+    gl.uniform3i(u.uTurn, ...turn);
+    gl.uniform3f(u.uZoom, ...zoom);
+    // A texture never samples the framebuffer being drawn (WebGL forbids the loop).
+    const spare = target === targets.smallA ? targets.smallB.texture : targets.smallA.texture;
+    bind(0, u.uTex, tex ?? spare);
+    bind(1, u.uFill, spare);
+    const graded = grade && !isNeutral(grade);
+    bind(2, u.uGrade, graded ? tableFor("grade:" + JSON.stringify(grade), LUT_SIZE, () => gradeTable(grade)).table : empty3d,
+         gl.TEXTURE_3D);
+    const lut = clip.lut;
+    bind(3, u.uLut, lut ? tableFor("lut:" + lut.key, lut.size, () => lut.data).table : empty3d, gl.TEXTURE_3D);
+    gl.uniform1i(u.uUseGrade, graded ? 1 : 0);
+    gl.uniform1i(u.uUseLut, lut ? 1 : 0);
+    gl.uniform1f(u.uLutSize, lut ? lut.size : 1);
+    gl.uniform1f(u.uSharpen, grade ? grade.sharpen / 100 * 1.5 : 0);
+    gl.uniform2f(u.uTexel, clip.width ? 1 / clip.width : 0, clip.height ? 1 / clip.height : 0);
+    gl.uniform1f(u.uVignette, clip.vignette ?? (grade ? grade.vignette : 0));
+    gl.uniform1f(u.uFade, clip.fade ?? 1);
+    draw();
   }
 
   function drawLayer(layer, frame, from, to) {
@@ -385,11 +543,21 @@ export function createCompositor(canvas) {
     return cells;
   }
 
-  // frame: {width, height (output pixels), background, clip, layers}
+  // frame: {width, height (output pixels), background, clip, next, transition, layers}
   function render(frame) {
     if (!size.width) return;
     let from = targets.a, to = targets.b;
-    if (frame.clip) {
+    if (frame.clip && frame.next && frame.transition) {
+      drawClip(frame.clip, frame, targets.clipA);
+      drawClip(frame.next, frame, targets.clipB);
+      const u = use("transition", from);
+      bind(0, u.uA, targets.clipA.texture);
+      bind(1, u.uB, targets.clipB.texture);
+      gl.uniform1i(u.uType, Math.max(0, TRANSITION_TYPES.indexOf(frame.transition.type)));
+      gl.uniform1f(u.uP, 1 - frame.transition.progress);
+      gl.uniform2f(u.uFrame, frame.width, frame.height);
+      draw();
+    } else if (frame.clip) {
       drawClip(frame.clip, frame, from);
     } else {
       gl.bindFramebuffer(gl.FRAMEBUFFER, from.framebuffer);

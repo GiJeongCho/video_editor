@@ -1,6 +1,7 @@
 // Project files (.vedit): save, open, relink moved files, and autosave.
 
 import {$, app, clock, getJson, post} from "./util.js";
+import {watchJob} from "./jobs.js";
 import {EMPTY_SNAPSHOT, loadEdit, resetHistory, selected, snapshot, state, toEdit} from "./model.js";
 
 // Snapshots of the edit when last saved and last autosaved; both start as the
@@ -69,7 +70,29 @@ async function applyProject(result, clean) {
   state.projectPath = result.path;
   savedSnapshot = clean ? snapshot() : "";
   app.refresh(true);
+  for (const entry of result.rederive ?? []) remake(entry, clean);
   return notes;
+}
+
+// A reversed or stabilised copy this PC does not have yet: make it, then use it.
+async function remake(entry, clean) {
+  try {
+    const job = await post("/api/derive", {source: entry.id, op: entry.op});
+    app.setStatus("프로젝트의 역재생·흔들림 보정 사본을 다시 만드는 중입니다… (오른쪽 아래 진행 상황)");
+    watchJob(job, {onDone: done => {
+      const info = done.result;
+      state.sources[info.id] = info;
+      const wasClean = clean && !dirty();
+      for (const item of [...state.clips, ...state.overlays, ...state.sounds]) {
+        if (item.source === entry.id) item.source = info.id;
+      }
+      state.bin = state.bin.map(id => (id === entry.id ? info.id : id));
+      if (wasClean) savedSnapshot = snapshot();
+      app.refresh(true);
+    }});
+  } catch (error) {
+    app.setStatus(error.message);
+  }
 }
 
 export function openProject() {

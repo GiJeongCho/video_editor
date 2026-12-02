@@ -32,6 +32,8 @@ class Job:
         self.created = time.monotonic()
         self.started = self.finished = None
         self.cancelled = threading.Event()
+        self.commit_lock = threading.Lock()
+        self.committed = False
         self.process = None
 
     def check(self):
@@ -41,6 +43,25 @@ class Job:
 
     def report(self, fraction):
         self.progress = min(1.0, max(self.progress, fraction))
+
+    def commit(self, publish):
+        """Publish the finished result once, atomically with respect to cancellation."""
+        with self.commit_lock:
+            self.check()
+            publish()
+            self.committed = True
+
+    def cancel(self):
+        with self.commit_lock:
+            if self.committed:
+                return
+            self.cancelled.set()
+            process = self.process
+            if process is not None and process.poll() is None:
+                try:
+                    process.terminate()
+                except ProcessLookupError:
+                    pass
 
     def public(self):
         now = time.monotonic()
@@ -85,10 +106,7 @@ class Jobs:
         job = self.items.get(job_id)
         if job is None:
             return None
-        job.cancelled.set()
-        process = job.process
-        if process is not None and process.poll() is None:
-            process.terminate()
+        job.cancel()
         return job
 
     def close(self):
@@ -124,7 +142,7 @@ class Jobs:
             job.process = None
 
 
-def run_ffmpeg(command, total_ticks, job=None, cwd=None):
+def run_ffmpeg(command, total_ticks, job=None, cwd=None, on_log=None):
     """Run FFmpeg, reporting progress over `total_ticks` of output to `job`.
 
     Raises Cancelled when the job is cancelled, FFmpegError when FFmpeg fails.
@@ -142,7 +160,10 @@ def run_ffmpeg(command, total_ticks, job=None, cwd=None):
     def read_errors():
         for line in process.stderr:
             tail.append(line.rstrip())
-            print(line, end="", file=sys.stderr, flush=True)
+            if on_log:
+                on_log(line)
+            else:
+                print(line, end="", file=sys.stderr, flush=True)
 
     reader = threading.Thread(target=read_errors, daemon=True)
     reader.start()

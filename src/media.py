@@ -14,6 +14,7 @@ import subprocess
 
 TIMEBASE = 1_000_000
 IMAGE_SUFFIXES = {".png", ".jpg", ".jpeg", ".webp", ".bmp"}
+LUT_SUFFIXES = {".cube"}
 
 
 def seconds(ticks):
@@ -82,6 +83,13 @@ def inspect_media(path):
     stream indexes, and whether it has sound. Audio: duration and stream index.
     Image: width, height, and stream index.
     """
+    if Path(path).suffix.lower() in LUT_SUFFIXES:
+        from color import parse_cube
+        try:
+            size, _ = parse_cube(Path(path).read_text(encoding="utf-8", errors="replace"))
+        except (OSError, ValueError):
+            raise ValueError(f"LUT 파일을 읽을 수 없습니다: {Path(path).name}") from None
+        return {"kind": "lut", "size": size}
     data = ffprobe(path)
     streams = data.get("streams", [])
     pictures = [stream for stream in streams if stream.get("codec_type") == "video"]

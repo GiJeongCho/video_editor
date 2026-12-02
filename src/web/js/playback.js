@@ -1,13 +1,15 @@
 // Preview playback. Two <video> elements take turns: while one plays the
 // current clip, the other already waits at the start of the next one, so a cut
-// switches pictures without seeking. Pictures, captions, and effects are
-// drawn by the compositor (gl.js); sound goes through Web Audio so volumes
-// above 100% and fades are heard as exported.
+// switches pictures without seeking. Across a transition both play at once:
+// the clip before runs on past its end and the clip after starts early, as
+// the export's handles do. Pictures, captions, and effects are drawn by the
+// compositor (gl.js); sound goes through Web Audio so volumes above 100% and
+// fades are heard as exported.
 
-import {US, $, app, clamp, setStatus} from "./util.js";
+import {US, $, app, clamp, pixelBox, setStatus} from "./util.js";
 import {alphaAt, background, boxAt, clipStart, frameOf, isVideo, locate, markedRange, outputSize,
-        span, state, total, visibleAt} from "./model.js";
-import {overlayDrawing} from "./text.js";
+        span, state, total, transitionAt, transitionLengths, visibleAt} from "./model.js";
+import {activeCaption, captionOverlay, overlayDrawing} from "./text.js";
 
 export let compositor = null;
 // rate: preview speed (0.25-2). reverse: J shuttle speed backwards (0 when off).
@@ -15,15 +17,18 @@ export let compositor = null;
 export const engine = {playing: false, current: -1, active: 0, rate: 1, reverse: 0, loop: false};
 
 const slots = [];
-let loop = 0, lastTick = 0, lastClipDraw = null;
+let loop = 0, lastTick = 0, trailing = null;  // trailing: the slot finishing a transition.
+const lastDraws = new Map();  // clip id -> its last good draw, shown while a seek finishes.
 const images = new Map();   // source id -> <img>
+const luts = new Map();     // source id -> {key, size, data} or "loading"
 const pips = new Map();     // overlay id -> <video>
 const players = new Map();  // sound id -> <audio>
 const drawn = [];           // Debug log of drawn frames: [slot, media time]; tests read it.
 
 // ---------- audio ----------
 
-let context = null, master = null;
+let context = null, master = null, detector = null, levels = null;
+let attenuation = 1, lastLevel = 0;
 const gains = new WeakMap();
 
 function audioContext() {
@@ -32,6 +37,9 @@ function audioContext() {
       context = new AudioContext();
       master = context.createGain();
       master.connect(context.destination);
+      detector = context.createAnalyser();
+      detector.fftSize = 1024;
+      levels = new Float32Array(detector.fftSize);
     } catch {
       context = false;  // Fall back to the elements' own volume (at most 100%).
     }
@@ -40,24 +48,41 @@ function audioContext() {
   return context;
 }
 
-function setGain(media, value) {
+function setGain(media, value, backing = false) {
   if (context && !gains.has(media)) {
     try {
       const source = context.createMediaElementSource(media);
       const gain = context.createGain();
       source.connect(gain).connect(master);
-      gains.set(media, gain);
+      gains.set(media, {node: gain, listening: false});
     } catch {
       gains.set(media, null);
     }
   }
-  const gain = gains.get(media);
-  if (gain) {
+  const entry = gains.get(media);
+  if (entry) {
+    const listening = !backing;
+    if (listening !== entry.listening) {
+      if (listening) entry.node.connect(detector);
+      else entry.node.disconnect(detector);
+      entry.listening = listening;
+    }
     media.volume = 1;
-    gain.gain.value = value;
+    entry.node.gain.value = value;
   } else {
     media.volume = clamp(value, 0, 1);
   }
+}
+
+function ducking() {
+  if (!engine.playing || !detector) { attenuation = 1; lastLevel = 0; return 1; }
+  detector.getFloatTimeDomainData(levels);
+  const rms = Math.sqrt(levels.reduce((sum, sample) => sum + sample * sample, 0) / levels.length);
+  const target = rms > 0.025 ? Math.pow(0.025 / rms, 0.875) : 1;
+  const now = performance.now(), smoothing = target < attenuation ? 25 : 280;
+  attenuation += (target - attenuation) * (1 - Math.exp(-(lastLevel ? now - lastLevel : 16) / smoothing));
+  lastLevel = now;
+  return attenuation;
 }
 
 // ---------- the two clip players ----------
@@ -70,9 +95,7 @@ function makeSlot(id, number) {
     slot.pendingTime = null;
   });
   el.addEventListener("seeked", () => {
-    if (engine.playing && slots[engine.active] === slot && el.paused && isActiveVideo(slot)) {
-      el.play().catch(() => {});
-    }
+    if (engine.playing && el.paused && shouldPlay(slot)) el.play().catch(() => {});
     app.renderFrame();
   });
   el.addEventListener("error", () => {
@@ -89,18 +112,22 @@ function makeSlot(id, number) {
   return slot;
 }
 
-function isActiveVideo(slot) {
-  const clip = state.clips[engine.current];
-  return clip && isVideo(clip) && slot.source === clip.source;
+const ready = slot => slot.pendingTime === null && !slot.el.seeking && slot.el.readyState >= 2;
+
+// The source time (µs) a clip shows at timeline time t, inside its file.
+function sourceTime(index, t) {
+  const clip = state.clips[index];
+  const time = clip.in + (t - clipStart(index)) * clip.speed;
+  return clamp(Math.round(time), 0, Math.max(0, state.sources[clip.source].duration - frameOf(clip)));
 }
 
-// Load a clip into a slot, paused at `offset` into the clip.
-function prepare(slot, index, offset = 0) {
+// Load a clip into a slot, paused at timeline time t (which may lie in a handle).
+function prepare(slot, index, t) {
   const clip = state.clips[index];
   slot.index = index;
   if (!clip || !isVideo(clip)) return;
   slot.el.playbackRate = clip.speed * engine.rate;
-  const time = (clip.in + offset * clip.speed) / US;
+  const time = sourceTime(index, t) / US;
   if (slot.source !== clip.source) {
     slot.source = clip.source;
     slot.frameTime = null;
@@ -108,29 +135,42 @@ function prepare(slot, index, offset = 0) {
     slot.el.src = "/api/media/" + clip.source;
   } else if (slot.pendingTime !== null) {
     slot.pendingTime = time;  // Still loading this file; seek once it is ready.
-  } else if (slot.el.currentTime !== time || slot.el.seeking) {
+  } else if (Math.abs(slot.el.currentTime - time) > 1e-6 || slot.el.seeking) {
     slot.el.currentTime = time;
   }
 }
 
-const ready = slot => slot.pendingTime === null && !slot.el.seeking && slot.el.readyState >= 2;
-
 function contiguous(clip, next) {
   return isVideo(clip) && isVideo(next) && next.source === clip.source && next.in === clip.out
-    && next.speed === clip.speed;
+    && next.speed === clip.speed && !clip.transition;
 }
 
-// Wait in the other slot at the start of the clip after the current one.
+const slotFor = index => slots.find(slot => slot.index === index && slot.source === state.clips[index]?.source);
+
+// A playing slot keeps playing while its clip shows: its own span, or a transition next to it.
+function shouldPlay(slot) {
+  const t = state.playhead, index = slot.index, clip = state.clips[index];
+  if (!clip || !isVideo(clip) || slot.source !== clip.source) return false;
+  const window = transitionAt(t);
+  if (window && (window.index === index || window.index + 1 === index)) return true;
+  return index === engine.current;
+}
+
+// Wait in the other slot for the clip after the current one, at the time it first shows.
 function prepareNext() {
+  const lengths = transitionLengths();
   const clip = state.clips[engine.current], next = state.clips[engine.current + 1];
   if (!clip || !next || !isVideo(next) || contiguous(clip, next)) return;
   const other = slots[1 - engine.active];
-  if (other.index !== engine.current + 1 || other.source !== next.source) prepare(other, engine.current + 1);
+  if (other === trailing) return;
+  const first = clipStart(engine.current + 1) - Math.floor(lengths[engine.current] / 2);
+  if (other.index !== engine.current + 1 || other.source !== next.source) prepare(other, engine.current + 1, first);
 }
 
 // Show the picture at timeline time t; the last frame stands in for the end.
 export function showFrame(t) {
   const spot = locate(t);
+  trailing = null;
   if (!spot) {
     engine.current = -1;
     app.renderFrame();
@@ -138,9 +178,15 @@ export function showFrame(t) {
   }
   engine.current = spot.index;
   const clip = state.clips[spot.index];
-  const offset = clamp(t - spot.start, 0, Math.max(0, span(clip) - frameOf(clip)));
-  if (isVideo(clip)) prepare(slots[engine.active], spot.index, offset);
-  prepareNext();
+  const at = Math.min(t, spot.start + Math.max(0, span(clip) - frameOf(clip)));
+  if (isVideo(clip)) prepare(slots[engine.active], spot.index, at);
+  const window = transitionAt(t);
+  if (window) {  // Both clips of the transition show; the other one waits in the other slot.
+    const neighbour = window.index === spot.index ? spot.index + 1 : window.index;
+    if (isVideo(state.clips[neighbour])) prepare(slots[1 - engine.active], neighbour, t);
+  } else {
+    prepareNext();
+  }
   app.renderFrame();
 }
 
@@ -159,8 +205,7 @@ export function play() {
   else if (state.playhead >= total() - 10_000) state.playhead = 0;
   engine.playing = true;
   showFrame(state.playhead);
-  const slot = slots[engine.active];
-  if (isActiveVideo(slot) && ready(slot)) slot.el.play().catch(() => {});
+  for (const slot of slots) if (shouldPlay(slot) && ready(slot)) slot.el.play().catch(() => {});
   lastTick = performance.now();
   const token = ++loop;  // A pause and play within one frame must not leave two loops.
   requestAnimationFrame(now => tick(now, token));
@@ -185,7 +230,7 @@ function tick(now, token) {
   const start = clipStart(engine.current), length = span(clip);
   if (isVideo(clip)) {
     const slot = slots[engine.active];
-    if (slot.source === clip.source && ready(slot)) {
+    if (slot.source === clip.source && slot.index === engine.current && ready(slot)) {
       const time = Math.round(slot.el.currentTime * US);
       state.playhead = start + clamp(Math.round((time - clip.in) / clip.speed), 0, length);
       const shown = slot.frameTime === null ? 0 : Math.round(slot.frameTime * US);
@@ -195,6 +240,20 @@ function tick(now, token) {
   } else {
     state.playhead = Math.min(start + length, state.playhead + Math.round((now - lastTick) * 1000 * engine.rate));
     if (state.playhead >= start + length) advance();
+  }
+  // Start the next clip when its transition begins; stop the last one when it ends.
+  const window = transitionAt(state.playhead);
+  if (window && window.index === engine.current) {
+    const other = slotFor(engine.current + 1);
+    if (other && ready(other) && other.el.paused) {
+      other.el.playbackRate = state.clips[engine.current + 1].speed * engine.rate;
+      other.el.play().catch(() => {});
+    }
+  }
+  if (trailing && !(window && window.index + 1 === engine.current)) {
+    trailing.el.pause();
+    trailing = null;
+    prepareNext();
   }
   const range = engine.loop ? markedRange() : null;
   if (range && state.playhead >= range[1]) {  // Back to the start of the marked range.
@@ -221,20 +280,25 @@ function advance() {
   const old = slots[engine.active];
   if (isVideo(next)) {
     const other = slots[1 - engine.active];
-    if (other.index !== engine.current || other.source !== next.source) prepare(other, engine.current);
+    if (other.index !== engine.current || other.source !== next.source) prepare(other, engine.current, state.playhead);
     engine.active = other.number;
     other.el.playbackRate = next.speed * engine.rate;
-    if (ready(other)) other.el.play().catch(() => {});
+    if (ready(other) && other.el.paused) other.el.play().catch(() => {});
   }
-  if (isVideo(clip)) old.el.pause();
+  if (isVideo(clip)) {
+    if (transitionAt(state.playhead)) trailing = old;  // It plays on into its handle.
+    else old.el.pause();
+  }
   prepareNext();
 }
 
 // Preview speed: the clips, sounds, and inserted videos all follow it.
 export function setRate(rate) {
   engine.rate = rate;
-  const clip = state.clips[engine.current];
-  if (clip && isVideo(clip)) slots[engine.active].el.playbackRate = clip.speed * rate;
+  for (const slot of slots) {
+    const clip = state.clips[slot.index];
+    if (clip && isVideo(clip)) slot.el.playbackRate = clip.speed * rate;
+  }
   for (const audio of players.values()) audio.playbackRate = rate;
   for (const media of pips.values()) media.playbackRate = rate;
 }
@@ -270,8 +334,8 @@ export function stopReverse() {
 
 // ---------- sounds and picture-in-picture videos ----------
 
-function syncPlayer(media, offset, length, gain, drift) {
-  setGain(media, gain);
+function syncPlayer(media, offset, length, gain, drift, backing = false) {
+  setGain(media, gain, backing);
   if (engine.playing && offset >= 0 && offset < length) {
     if (media.paused) {
       media.currentTime = offset / US;
@@ -291,17 +355,31 @@ function fadeGain(volume, offset, length, fadeIn, fadeOut) {
   return gain;
 }
 
+function clipGain(index, t) {
+  const clip = state.clips[index];
+  if (!clip || !isVideo(clip) || clip.muted || state.tracks.videoMuted) return 0;
+  const offset = t - clipStart(index);
+  return fadeGain(clip.volume, offset, span(clip), clip.audioFadeIn, clip.audioFadeOut);
+}
+
 export function syncMedia() {
   const t = state.playhead;
-  const clip = state.clips[engine.current];
+  const window = transitionAt(t);
   for (const slot of slots) {
-    const on = clip && isVideo(clip) && slot === slots[engine.active] && !clip.muted && !state.tracks.videoMuted;
-    const offset = clip ? t - clipStart(engine.current) : 0;
-    setGain(slot.el, on ? fadeGain(clip.volume, offset, span(clip), clip.audioFadeIn, clip.audioFadeOut) : 0);
+    let gain = 0;
+    if (window && (slot.index === window.index || slot.index === window.index + 1)) {
+      const share = slot.index === window.index ? 1 - window.progress : window.progress;
+      const start = clipStart(slot.index);
+      gain = clipGain(slot.index, clamp(t, start, start + span(state.clips[slot.index]))) * share;
+    } else if (slot === slots[engine.active] && slot.index === engine.current) {
+      gain = clipGain(engine.current, t);
+    }
+    setGain(slot.el, gain);
   }
   for (const [id, audio] of players) {
     if (!state.sounds.some(sound => sound.id === id)) { audio.pause(); players.delete(id); }
   }
+  const duck = state.sounds.some(sound => sound.duck) ? ducking() : 1;
   for (const sound of state.sounds) {
     let audio = players.get(sound.id);
     if (!audio) {
@@ -312,8 +390,8 @@ export function syncMedia() {
     const offset = t - sound.start;
     audio.playbackRate = engine.rate;
     const gain = state.tracks.soundsMuted ? 0 : fadeGain(sound.volume, offset, sound.length, sound.fadeIn, sound.fadeOut);
-    syncPlayer(audio, offset + sound.in, sound.in + sound.length, gain, 250_000);
-    if (offset < 0) audio.pause();
+    syncPlayer(audio, offset < 0 ? -1 : offset + sound.in, sound.in + sound.length,
+               gain * (sound.duck ? duck : 1), 250_000, sound.duck);
   }
   for (const [id, media] of pips) {
     if (!state.overlays.some(item => item.id === id && item.type === "video")) {
@@ -371,30 +449,37 @@ function imageFor(sourceId) {
   return image.complete && image.naturalWidth ? image : null;
 }
 
-// ---------- the frame to draw ----------
-
-const roundHalfEven = value => {
-  const floor = Math.floor(value), rest = value - floor;
-  return rest > 0.5 || (rest === 0.5 && floor % 2) ? floor + 1 : floor;
-};
-
-// The even pixel box the export uses (render.pixel_box), as fractions.
-export function pixelBox(box, width, height) {
-  const x = Math.min(roundHalfEven(box.x * width / 2) * 2, width - 2);
-  const y = Math.min(roundHalfEven(box.y * height / 2) * 2, height - 2);
-  const w = Math.min(Math.max(2, roundHalfEven(box.w * width / 2) * 2), width - x);
-  const h = Math.min(Math.max(2, roundHalfEven(box.h * height / 2) * 2), height - y);
-  return {x, y, w, h};
+// A LUT file the user opened, as table bytes for the compositor.
+function lutFor(sourceId) {
+  const found = luts.get(sourceId);
+  if (found === "loading") return null;
+  if (found) return found;
+  luts.set(sourceId, "loading");
+  fetch(`/api/lut/${sourceId}`).then(response => (response.ok ? response.arrayBuffer() : null)).then(data => {
+    if (!data) { luts.delete(sourceId); return; }
+    luts.set(sourceId, {key: sourceId, size: state.sources[sourceId].size, data: new Uint8Array(data)});
+    app.renderFrame();
+  }).catch(() => luts.delete(sourceId));
+  return null;
 }
 
-function clipDraw(t) {
-  const clip = state.clips[engine.current];
+// ---------- the frame to draw ----------
+
+// How clip `index` looks at timeline time t (which may lie in a transition handle).
+function clipDraw(index, t) {
+  const clip = state.clips[index];
   if (!clip) return null;
-  const offset = t - clipStart(engine.current), length = span(clip);
+  const offset = t - clipStart(index), length = span(clip);
   let fade = 1;
   if (clip.fadeIn) fade *= clamp(offset / clip.fadeIn, 0, 1);
   if (clip.fadeOut) fade *= clamp((length - offset) / clip.fadeOut, 0, 1);
-  const base = {kind: clip.kind, fit: clip.fit, fade, grade: clip.grade, transform: clip.transform};
+  let zoom = [clip.transform.zoom, clip.transform.panX, clip.transform.panY];
+  if (clip.kenBurns) {
+    const f = clamp(offset / Math.max(1, length), 0, 1), a = clip.kenBurns.from, b = clip.kenBurns.to;
+    zoom = [a.zoom + (b.zoom - a.zoom) * f, a.x + (b.x - a.x) * f, a.y + (b.y - a.y) * f];
+  }
+  const base = {kind: clip.kind, fit: clip.fit, fade, grade: clip.grade, transform: clip.transform, zoom,
+                lut: clip.grade.lut ? lutFor(clip.grade.lut) : null};
   if (clip.kind === "color") return {...base, color: clip.color};
   const source = state.sources[clip.source];
   if (clip.kind === "image") {
@@ -402,23 +487,31 @@ function clipDraw(t) {
     return image ? {...base, source: image, key: "img:" + clip.source, version: 1,
                     width: source.width, height: source.height} : null;
   }
-  const slot = slots[engine.active];
-  const shown = slot.frameTime === null ? null : Math.round(slot.frameTime * US);
-  const valid = slot.source === clip.source && ready(slot) && shown !== null
-    && shown >= clip.in - source.frame && shown < clip.out;
-  if (!valid) return lastClipDraw ? {...lastClipDraw, fade} : null;
-  if (engine.playing) {
+  const slot = slotFor(index);
+  const expected = sourceTime(index, t);
+  const shown = slot?.frameTime == null ? null : Math.round(slot.frameTime * US);
+  const tolerance = engine.playing ? 300_000 : source.frame + 1000;
+  const valid = slot && ready(slot) && shown !== null && Math.abs(shown - expected) <= tolerance;
+  if (!valid) {
+    const last = lastDraws.get(clip.id);
+    return last ? {...last, fade, zoom} : null;
+  }
+  if (engine.playing && index === engine.current) {
     drawn.push([slot.number, slot.frameTime]);
     if (drawn.length > 20_000) drawn.splice(0, 10_000);
   }
-  return {...base, source: slot.el, key: "slot" + slot.number, version: slot.version,
-          width: source.width, height: source.height};
+  const draw = {...base, source: slot.el, key: "slot" + slot.number, version: slot.version,
+                width: source.width, height: source.height};
+  lastDraws.set(clip.id, draw);
+  return draw;
 }
 
 function layersAt(t, width, height) {
   const layers = [];
-  if (state.tracks.effectsHidden) return layers;
-  for (const item of state.overlays) {
+  const overlays = state.tracks.effectsHidden ? [] : state.overlays;
+  const cue = state.tracks.captionsHidden ? null : activeCaption(state.subtitles.items, t);
+  const captions = cue ? [captionOverlay(cue, state.subtitles.style, {width, height})] : [];
+  for (const item of [...overlays, ...captions]) {
     if (!visibleAt(item, t)) continue;
     const box = pixelBox(boxAt(item, t), width, height);
     const fraction = [box.x / width, box.y / height, box.w / width, box.h / height];
@@ -453,7 +546,7 @@ function layersAt(t, width, height) {
   return layers;
 }
 
-let scheduled = false;
+let scheduled = false, lastFrame = null;
 
 // Draw the preview now (during playback) or on the next animation frame.
 export function renderFrame() {
@@ -463,31 +556,39 @@ export function renderFrame() {
   requestAnimationFrame(() => { scheduled = false; drawNow(); });
 }
 
-let lastFrame = null;
-
 function drawNow() {
   if (!state.clips.length) return;
   const {width, height} = outputSize();
-  const clip = clipDraw(state.playhead);
-  if (clip && clip.kind === "video") lastClipDraw = clip;
-  lastFrame = {width, height, background: background(), clip, layers: layersAt(state.playhead, width, height)};
+  const t = state.playhead;
+  const window = transitionAt(t);
+  let clip, next = null, transition = null;
+  if (window) {
+    clip = clipDraw(window.index, t);
+    next = clipDraw(window.index + 1, t);
+    transition = {type: window.type, progress: window.progress};
+  } else {
+    clip = clipDraw(engine.current >= 0 ? engine.current : locate(t).index, t);
+  }
+  lastFrame = {width, height, background: background(), clip, next, transition, layers: layersAt(t, width, height)};
   compositor.render(lastFrame);
 }
 
 // True once the preview shows the picture for the playhead (tests wait for it).
 function settled() {
-  const spot = locate(state.playhead);
-  if (!spot) return true;
-  const clip = state.clips[spot.index];
-  if (clip.kind === "color") return true;
-  if (clip.kind === "image") return Boolean(imageFor(clip.source));
-  const slot = slots[engine.active];
-  if (!ready(slot) || slot.frameTime === null || slot.source !== clip.source) return false;
-  const offset = clamp(state.playhead - spot.start, 0, Math.max(0, span(clip) - frameOf(clip)));
-  const expected = clip.in + offset * clip.speed;
-  const frame = state.sources[clip.source].frame;
-  return Math.abs(slot.frameTime * US - expected) <= frame
-    && state.overlays.every(item => item.type !== "image" || imageFor(item.source));
+  const t = state.playhead;
+  const window = transitionAt(t);
+  const indexes = window ? [window.index, window.index + 1] : [locate(t)?.index];
+  for (const index of indexes) {
+    const clip = state.clips[index];
+    if (!clip || clip.kind === "color") continue;
+    if (clip.kind === "image") { if (!imageFor(clip.source)) return false; continue; }
+    const slot = slotFor(index);
+    if (!slot || !ready(slot) || slot.frameTime === null) return false;
+    const at = window ? t : Math.min(t, clipStart(index) + Math.max(0, span(clip) - frameOf(clip)));
+    if (Math.abs(slot.frameTime * US - sourceTime(index, at)) > state.sources[clip.source].frame) return false;
+  }
+  return state.overlays.every(item => item.type !== "image" || imageFor(item.source))
+    && state.clips.every(clip => !clip.grade.lut || lutFor(clip.grade.lut));
 }
 
 export function setupPlayback(createCompositor) {
@@ -502,4 +603,4 @@ export function setupPlayback(createCompositor) {
   compositor = createCompositor($("view"));
 }
 
-export function forgetClipFrame() { lastClipDraw = null; }
+export function forgetClipFrame() { lastDraws.clear(); }

@@ -21,15 +21,19 @@ import subprocess
 import sys
 import tempfile
 import threading
-from urllib.parse import parse_qs, unquote, urlsplit
+from urllib.parse import parse_qs, urlsplit
 from uuid import uuid4
 import webbrowser
 
 import analysis
+import color
+import derive
+import export_profiles
+import transcription
 from jobs import Jobs
-from media import ffmpeg_tool, inspect_media
+from media import TIMEBASE, ffmpeg_tool, inspect_media
 from project import autosave_summary, read_project, save_project
-from render import render_project
+from render import render_audio, render_project
 from timeline import check_edit, check_project
 
 
@@ -46,11 +50,12 @@ PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
 RANGE = re.compile(r"bytes=(\d*)-(\d*)")
 KINDS = {
     "video": ("영상", "*.mp4 *.m4v *.mov *.mkv *.webm *.avi *.ts"),
-    "audio": ("소리", "*.mp3 *.wav *.m4a *.aac *.ogg *.flac *.opus"),
+    "audio": ("소리", "*.mp3 *.wav *.m4a *.aac *.ogg *.flac *.opus *.webm"),
     "image": ("그림", "*.png *.jpg *.jpeg *.webp *.bmp"),
     "project": ("프로젝트", "*.vedit"),
+    "lut": ("LUT", "*.cube"),
 }
-PUBLIC = ("kind", "duration", "width", "height", "frame", "audio")
+PUBLIC = ("kind", "duration", "width", "height", "frame", "audio", "size")
 NO_DIALOG = "파일 선택 창을 열 수 없습니다. 파일 경로를 붙여 넣으세요."
 dialog_lock = threading.Lock()
 
@@ -104,7 +109,7 @@ def unique_path(folder, name):
     stem, suffix = Path(name).stem, Path(name).suffix
     for number in itertools.count(1):
         candidate = folder / (f"{stem} ({number}){suffix}" if number > 1 else name)
-        if not candidate.exists():
+        if not candidate.exists() and not candidate.with_name(candidate.name + ".part").exists():
             return candidate
 
 
@@ -115,14 +120,14 @@ def choose_project_path(near):
                        filetypes=[KINDS["project"]], **options)
 
 
-def output_path(source, taken=()):
-    """Return an unused '<name>-편집.mp4' path in the source's folder.
+def output_path(source, taken=(), extension=".mp4"):
+    """Return an unused edited-file path in the source's folder.
 
     `taken` holds paths that running exports will create.
     """
     for number in itertools.count(1):
         suffix = f" ({number})" if number > 1 else ""
-        candidate = source.with_name(f"{source.stem}-편집{suffix}.mp4")
+        candidate = source.with_name(f"{source.stem}-편집{suffix}{extension}")
         if not candidate.exists() and candidate not in taken:
             return candidate
 
@@ -159,7 +164,7 @@ class EditorHandler(BaseHTTPRequestHandler):
 
     def do_GET(self):
         url = urlsplit(self.path)
-        if url.path.startswith(("/api/thumb/", "/api/peaks/")):
+        if url.path.startswith(("/api/thumb/", "/api/peaks/", "/api/lut/")):
             if not self.local_host():
                 self.send_error(403)
                 return
@@ -229,7 +234,14 @@ class EditorHandler(BaseHTTPRequestHandler):
             self.send_error(404)
             return
         try:
-            if kind == "thumb":
+            if kind == "lut":
+                if source["kind"] != "lut":
+                    self.send_error(404)
+                    return
+                size, values = color.parse_cube(source["path"].read_text(encoding="utf-8", errors="replace"))
+                body = bytes(round(min(max(value, 0.0), 1.0) * 255) for rgb in values for value in (*rgb, 1.0))
+                content_type = "application/octet-stream"
+            elif kind == "thumb":
                 if source["kind"] != "video":
                     self.send_error(404)
                     return
@@ -295,9 +307,13 @@ class EditorHandler(BaseHTTPRequestHandler):
     def do_POST(self):
         routes = {"/api/browse": self.browse, "/api/open": self.open_source,
                   "/api/picture": self.save_picture, "/api/export": self.export,
+                  "/api/captions": self.captions,
+                  "/api/silence": self.silence,
+                  "/api/audio-preview": self.audio_preview,
                   "/api/project/open": self.open_project, "/api/project/save": self.save_project,
                   "/api/autosave": self.autosave, "/api/autosave/restore": self.restore_autosave,
-                  "/api/reveal": self.reveal, "/api/frame": self.save_frame}
+                  "/api/reveal": self.reveal, "/api/frame": self.save_frame,
+                  "/api/derive": self.derive}
         url = urlsplit(self.path)
         route = routes.get(self.path)
         if url.path == "/api/upload":
@@ -333,16 +349,29 @@ class EditorHandler(BaseHTTPRequestHandler):
             raise ValueError("잘못된 요청입니다.")
         return data
 
-    def register(self, path):
-        """Inspect a file and give the page an id for it."""
-        try:
-            info = inspect_media(path)
-        except subprocess.CalledProcessError:
-            raise ValueError(f"파일을 읽을 수 없습니다: {path.name}") from None
-        token = secrets.token_urlsafe(16)
-        self.server.sources[token] = {**info, "path": path}
-        return {"id": token, "name": path.name, "path": str(path),
-                **{key: info[key] for key in PUBLIC if key in info}}
+    def register(self, path, derived=None):
+        return self.server.register(path, derived)
+
+    def derive(self):
+        """Start making a reversed or stabilised copy; the job's result is the new file."""
+        data = self.read_json()
+        source = self.server.sources.get(data.get("source"))
+        operation = data.get("op")
+        if source is None or source["kind"] != "video" or operation not in derive.OPERATIONS:
+            raise ValueError("만들 수 없는 작업입니다.")
+        original = source.get("derived", {}).get("path", source["path"])
+        if source.get("derived"):  # Work from the original file, not a copy of it.
+            source = {**inspect_media(original), "path": original}
+        output = derive.derived_path(self.server.folder("cache"), original, operation)
+        server = self.server
+
+        def work(job):
+            if not output.is_file():
+                derive.make(operation, source, output, job)
+            return server.register(output, {"op": operation, "path": original})
+
+        job = self.server.jobs.submit(operation, f"{original.name} {derive.OPERATIONS[operation]}", work)
+        self.send_json(200, job.public())
 
     def browse(self):
         data = self.read_json()
@@ -356,15 +385,19 @@ class EditorHandler(BaseHTTPRequestHandler):
 
     def upload(self, query):
         """Copy a file dropped on the page into the editor's media folder, then open it."""
-        name = unquote(query.get("name", [""])[0])
+        name = query.get("name", [""])[0]
         size = int(self.headers.get("Content-Length") or -1)
+        recorded = query.get("recorded") == ["1"]
         if not name or not 0 < size <= MAX_UPLOAD:
             raise ValueError("가져올 파일이 없습니다.")
         folder = self.server.folder("media")
         with self.server.lock:  # Two uploads of one name must not pick the same path.
             path = unique_path(folder, name)
+            if recorded and path.suffix.lower() not in (".webm", ".ogg", ".m4a"):
+                raise ValueError("브라우저 녹음 형식이 지원되지 않습니다.")
             partial = path.with_name(path.name + ".part")
             partial.touch()
+        remuxed = folder / f".{uuid4().hex}{path.suffix}"
         try:
             with partial.open("wb") as file:
                 remaining = size
@@ -374,9 +407,21 @@ class EditorHandler(BaseHTTPRequestHandler):
                         raise ConnectionError("Upload ended early.")
                     file.write(chunk)
                     remaining -= len(chunk)
-            partial.rename(path)
+            if recorded:
+                # MediaRecorder may omit duration and seek information in WebM.
+                # Finalize the container while copying the existing audio packets.
+                subprocess.run([ffmpeg_tool("ffmpeg"), "-v", "error", "-nostdin", "-i", str(partial),
+                                "-map", "0:a:0", "-c:a", "copy", str(remuxed)],
+                               capture_output=True, check=True)
+                remuxed.rename(path)
+            else:
+                partial.rename(path)
+        except subprocess.CalledProcessError:
+            raise ValueError("브라우저 녹음의 소리 트랙을 읽을 수 없습니다.") from None
         finally:
             partial.unlink(missing_ok=True)
+            if recorded:
+                remuxed.unlink(missing_ok=True)
         try:
             self.send_json(200, self.register(path))
         except ValueError:
@@ -417,32 +462,76 @@ class EditorHandler(BaseHTTPRequestHandler):
         body = self.read_body(MAX_PICTURE)
         if not body.startswith(PNG_SIGNATURE):
             raise ValueError("PNG 그림만 받을 수 있습니다.")
-        if self.server.pictures is None:
-            self.server.pictures = Path(tempfile.mkdtemp(prefix="video-editor-pictures-"))
-        path = self.server.pictures / f"{uuid4().hex}.png"
+        path = self.server.scratch_folder() / f"{uuid4().hex}.png"
         path.write_bytes(body)
         self.send_json(200, self.register(path))
 
     def export(self):
         """Start rendering the page's edit; the page follows the job until it ends."""
-        project = check_project(self.read_json().get("project"), self.server.sources)
+        data = self.read_json()
+        project = check_project(data.get("project"), self.server.sources, data.get("captionImages"))
+        profile = export_profiles.options(data.get("options"))
+        extension = export_profiles.format_info(profile)[0]
         first = next((clip["source"]["path"] for clip in project["clips"] if "source" in clip),
                      None)
         if first is None:
             raise ValueError("단색 클립만으로는 저장할 폴더를 정할 수 없습니다. 영상이나 사진을 넣어 주세요.")
-        taken = self.server.exports
-        with self.server.lock:
-            output = output_path(first, taken)
-            taken.add(output)
+        def work(job):
+            output = output_path(first, extension=extension)
+            job.title = f"{output.name} 내보내기"
+            encoder = render_project(project, output, job, profile)
+            return {"path": str(output), "name": output.name, "encoder": encoder}
+
+        job = self.server.jobs.submit("export", f"{first.stem} {extension[1:].upper()} 내보내기", work)
+        self.send_json(200, job.public())
+
+    def captions(self):
+        data = self.read_json()
+        language = data.get("language", "auto")
+        if language not in transcription.LANGUAGES:
+            raise ValueError("지원하지 않는 자막 언어입니다.")
+        project = check_project(data.get("project"), self.server.sources)
+        program = transcription.executable()
+        workspace = self.server.folder("jobs")
+        job = self.server.jobs.submit("captions", "자동 자막", lambda job: transcription.generate(
+            project, program, language, workspace, job))
+        self.send_json(200, job.public())
+
+    def silence(self):
+        data = self.read_json()
+        threshold, minimum = data.get("threshold", -35), data.get("minimum", 0.5)
+        if type(threshold) not in (int, float) or not -80 <= threshold <= -10:
+            raise ValueError("무음 기준은 -80~-10dB여야 합니다.")
+        if type(minimum) not in (int, float) or not 0.1 <= minimum <= 10:
+            raise ValueError("최소 무음 길이는 0.1~10초여야 합니다.")
+        project = check_project(data.get("project"), self.server.sources)
+        workspace = self.server.folder("jobs")
+        job = self.server.jobs.submit("silence", "무음 구간 찾기", lambda job: analysis.silences(
+            project, threshold, minimum, workspace, job))
+        self.send_json(200, job.public())
+
+    def audio_preview(self):
+        data = self.read_json()
+        project = check_project(data.get("project"), self.server.sources)
+        start = data.get("start", 0)
+        if type(start) is not int or not 0 <= start < project["total"]:
+            raise ValueError("소리를 확인할 위치를 타임라인 안에서 고르세요.")
+        end = min(start + 8 * TIMEBASE, project["total"])
+        folder = self.server.scratch_folder()
 
         def work(job):
+            path = folder / f"{uuid4().hex}.wav"
             try:
-                render_project(project, output, job)
+                render_audio(project, path, job, preview_range=(start, end))
+                opened = self.server.register(path)
+                return {"media": opened["id"], "start": start, "end": end}
+            except Exception:
+                path.unlink(missing_ok=True)
+                raise
             finally:
-                taken.discard(output)
-            return {"path": str(output), "name": output.name}
+                path.with_suffix(".filters.txt").unlink(missing_ok=True)
 
-        job = self.server.jobs.submit("export", f"{output.name} 내보내기", work)
+        job = self.server.jobs.submit("audio-preview", "처리된 소리 미리 듣기", work)
         self.send_json(200, job.public())
 
     def cancel_job(self, job_id):
@@ -512,8 +601,16 @@ class EditorHandler(BaseHTTPRequestHandler):
     def load(self, project_file, reported_path):
         """Open every file a project uses; list the ones that moved or changed kind."""
         files, edit = read_project(project_file)
-        opened, missing = {}, []
+        opened, missing, rederive = {}, [], []
         for key, entry in files.items():
+            if entry["path"].is_file() and entry.get("derive"):
+                made = derive.derived_path(self.server.folder("cache"), entry["path"], entry["derive"])
+                if made.is_file():
+                    opened[key] = self.register(made, {"op": entry["derive"], "path": entry["path"]})
+                else:  # Open the original for now; the page asks for the copy again.
+                    opened[key] = self.register(entry["path"])
+                    rederive.append({"key": key, "op": entry["derive"], "id": opened[key]["id"]})
+                continue
             if entry["path"].is_file():
                 try:
                     info = self.register(entry["path"])
@@ -525,7 +622,8 @@ class EditorHandler(BaseHTTPRequestHandler):
             missing.append({"key": key, "kind": entry["kind"], "path": str(entry["path"]),
                             "name": entry["path"].name, "duration": entry["duration"]})
         name = Path(reported_path).name if reported_path else None
-        return {"path": reported_path, "name": name, "edit": edit, "files": opened, "missing": missing}
+        return {"path": reported_path, "name": name, "edit": edit, "files": opened, "missing": missing,
+                "rederive": rederive}
 
     def autosave(self):
         """Keep the latest edit so it can be restored after a crash or a closed tab."""
@@ -563,7 +661,6 @@ class EditorServer(ThreadingHTTPServer):
         self.thumbs = analysis.Cache(3000)
         self.peaks = analysis.Cache(64)
         self.jobs = Jobs()
-        self.exports = set()  # Output paths of exports still rendering.
         self.lock = threading.Lock()
         super().__init__(address, handler)
 
@@ -572,12 +669,36 @@ class EditorServer(ThreadingHTTPServer):
             self.socket.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
         super().server_bind()
 
+    def register(self, path, derived=None):
+        """Inspect a file and give the page an id for it.
+
+        `derived` ({"op", "path"}) marks a reversed or stabilised copy of a file.
+        """
+        try:
+            info = inspect_media(path)
+        except subprocess.CalledProcessError:
+            raise ValueError(f"파일을 읽을 수 없습니다: {path.name}") from None
+        token = secrets.token_urlsafe(16)
+        self.sources[token] = {**info, "path": path, **({"derived": derived} if derived else {})}
+        name = path.name
+        if derived:
+            name = f"{derived['path'].name} ({derive.OPERATIONS[derived['op']]})"
+        return {"id": token, "name": name, "path": str(derived["path"] if derived else path),
+                **({"derived": derived["op"]} if derived else {}),
+                **{key: info[key] for key in PUBLIC if key in info}}
+
     def folder(self, name):
         if self.data is None and self.temporary_data is None:
             self.temporary_data = Path(tempfile.mkdtemp(prefix="video-editor-data-"))
         folder = (self.data or self.temporary_data) / name
         folder.mkdir(parents=True, exist_ok=True)
         return folder
+
+    def scratch_folder(self):
+        with self.lock:
+            if self.pictures is None:
+                self.pictures = Path(tempfile.mkdtemp(prefix="video-editor-pictures-"))
+            return self.pictures
 
     def peaks_of(self, source):
         """Waveform peaks of a file, kept in memory and in the cache folder."""
