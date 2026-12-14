@@ -31,6 +31,7 @@ export function place(node, box) {
 export function renderLayer() {
   layer.replaceChildren();
   for (const item of state.overlays) {
+    if (item.type === "fade") continue;
     const node = document.createElement("div");
     node.className = `overlay ${item.type}` + (state.selection?.id === item.id ? " selected" : "")
       + (item.type === "mosaic" && item.shape === "ellipse" ? " ellipse" : "");

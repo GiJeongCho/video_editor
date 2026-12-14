@@ -641,6 +641,22 @@ class Graph:
         self.add(f"[{video_label}][caption_track]overlay=0:0:format=auto[captioned]")
         return "captioned"
 
+    def timeline_fades(self, items, video_label):
+        """Draw a black mask whose opacity follows the exact timeline times."""
+        brightness = []
+        for item in items:
+            start, end = seconds(item["start"]), seconds(item["end"])
+            length = seconds(item["end"] - item["start"])
+            progress = f"(T-{start})/{length}"
+            value = progress if item["direction"] == "in" else f"1-{progress}"
+            brightness.append(f"if(gte(T,{start})*lt(T,{end}),{value},1)")
+        alpha = "255*(1-" + "*".join(brightness) + ")"
+        # Evaluate the uniform colour on a 2x2 picture, then stretch it to the canvas.
+        self.add(f"color=black:s=2x2:r={self.fps}:d={seconds(self.project['total'])},format=yuva420p,"
+                 f"geq=lum=16:cb=128:cr=128:a='{alpha}',scale={self.width}:{self.height}[fade_mask]")
+        self.add(f"[{video_label}][fade_mask]overlay=0:0:format=auto[faded]")
+        return "faded"
+
 
 def build_graph(project, profile=None):
     """Return (inputs, filter graph, video label, audio label or None, helper files).
@@ -653,10 +669,16 @@ def build_graph(project, profile=None):
     graph.join(has_audio)
 
     video_label = "base"
+    fades = []
     for i, item in enumerate(project["overlays"]):
-        video_label = graph.overlay(i, item, video_label)
+        if item["type"] == "fade":
+            fades.append(item)
+        else:
+            video_label = graph.overlay(i, item, video_label)
     if project.get("caption_images"):
         video_label = graph.caption_track(project["caption_images"], video_label)
+    if fades:
+        video_label = graph.timeline_fades(fades, video_label)
     if profile:
         filters = []
         width, height, fps = profile["width"], profile["height"], profile["fps"]

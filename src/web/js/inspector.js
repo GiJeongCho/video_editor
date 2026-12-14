@@ -1,7 +1,7 @@
 // The properties panel for the selected clip, overlay, or sound.
 
 import {US, $, app, button, clamp, clock, element, field} from "./util.js";
-import {MIN_ITEM, allSelected, beginChange, endChange, find, isVideo, retimeClip, selected, span,
+import {MIN_ITEM, allSelected, beginChange, endChange, fadeName, find, isVideo, retimeClip, selected, span,
         state, total} from "./model.js";
 import {textWidth} from "./text.js";
 import {PRESET_NAMES} from "./grade.js";
@@ -322,6 +322,14 @@ function denoiseField(item) {
 }
 
 function overlayPanel(panel, item) {
+  if (item.type === "fade") {
+    $("inspector-title").textContent = fadeName(item.direction);
+    panel.append(timeField("시작", item, "start"), timeField("끝", item, "end"),
+                 selectField("방향", "direction", [["in", "페이드 인"], ["out", "페이드 아웃"]], item.direction,
+                             (target, direction) => { target.direction = direction; }),
+                 button("삭제", actions.remove, "danger"));
+    return;
+  }
   $("inspector-title").textContent = {mosaic: "모자이크", image: "이미지", text: "텍스트", shape: "도형",
                                       video: "화면 속 영상"}[item.type];
   if (item.type === "image" || item.type === "video") {

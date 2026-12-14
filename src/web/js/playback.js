@@ -8,7 +8,7 @@
 
 import {US, $, app, clamp, pixelBox, setStatus} from "./util.js";
 import {alphaAt, background, boxAt, clipStart, frameOf, isVideo, locate, markedRange, outputSize,
-        span, state, total, transitionAt, transitionLengths, visibleAt} from "./model.js";
+        pictureBrightness, span, state, total, transitionAt, transitionLengths, visibleAt} from "./model.js";
 import {activeCaption, captionOverlay, overlayDrawing} from "./text.js";
 
 export let compositor = null;
@@ -512,7 +512,7 @@ function layersAt(t, width, height) {
   const cue = state.tracks.captionsHidden ? null : activeCaption(state.subtitles.items, t);
   const captions = cue ? [captionOverlay(cue, state.subtitles.style, {width, height})] : [];
   for (const item of [...overlays, ...captions]) {
-    if (!visibleAt(item, t)) continue;
+    if (item.type === "fade" || !visibleAt(item, t)) continue;
     const box = pixelBox(boxAt(item, t), width, height);
     const fraction = [box.x / width, box.y / height, box.w / width, box.h / height];
     if (item.type === "mosaic") {
@@ -569,11 +569,12 @@ function drawNow() {
   } else {
     clip = clipDraw(engine.current >= 0 ? engine.current : locate(t).index, t);
   }
-  lastFrame = {width, height, background: background(), clip, next, transition, layers: layersAt(t, width, height)};
+  lastFrame = {width, height, background: background(), clip, next, transition,
+               brightness: pictureBrightness(t), layers: layersAt(t, width, height)};
   compositor.render(lastFrame);
 }
 
-// True once the preview shows the picture for the playhead (tests wait for it).
+// True once the images and video used at the playhead are ready to draw.
 function settled() {
   const t = state.playhead;
   const window = transitionAt(t);
@@ -581,14 +582,53 @@ function settled() {
   for (const index of indexes) {
     const clip = state.clips[index];
     if (!clip || clip.kind === "color") continue;
+    if (clip.grade.lut && !lutFor(clip.grade.lut)) return false;
     if (clip.kind === "image") { if (!imageFor(clip.source)) return false; continue; }
     const slot = slotFor(index);
     if (!slot || !ready(slot) || slot.frameTime === null) return false;
     const at = window ? t : Math.min(t, clipStart(index) + Math.max(0, span(clip) - frameOf(clip)));
     if (Math.abs(slot.frameTime * US - sourceTime(index, at)) > state.sources[clip.source].frame) return false;
   }
-  return state.overlays.every(item => item.type !== "image" || imageFor(item.source))
-    && state.clips.every(clip => !clip.grade.lut || lutFor(clip.grade.lut));
+  if (state.tracks.effectsHidden) return true;
+  for (const item of state.overlays) {
+    if (!visibleAt(item, t)) continue;
+    if (item.type === "image" && !imageFor(item.source)) return false;
+    if (item.type === "video") {
+      const media = pipFor(item);
+      const at = Math.min(media.duration, (item.in + t - item.start) / US);
+      if (media.readyState < 2 || media.seeking || Math.abs(media.currentTime - at) > 0.02) return false;
+    }
+  }
+  return true;
+}
+
+export async function captureFrame() {
+  const time = state.playhead, first = state.clips[0]?.id;
+  const deadline = performance.now() + 5000;
+  while (!settled()) {
+    if (performance.now() >= deadline) throw new Error("지정한 프레임을 불러오지 못했습니다.");
+    await new Promise(resolve => requestAnimationFrame(resolve));
+    if (state.playhead !== time || state.clips[0]?.id !== first) throw new Error("편집 위치가 바뀌었습니다.");
+  }
+  drawNow();
+  const {width, height} = lastFrame;
+  const long = Math.max(width, height), short = Math.min(width, height);
+  const scale = Math.min(3840 / long, Math.max(1, 1280 / long, 720 / short));
+  const canvas = document.createElement("canvas");
+  canvas.width = Math.round(width * scale);
+  canvas.height = Math.round(height * scale);
+  const previous = compositor.size;
+  try {
+    compositor.resize(canvas.width, canvas.height);
+    compositor.render(lastFrame);
+    canvas.getContext("2d").drawImage($("view"), 0, 0);
+  } finally {
+    compositor.resize(previous.width, previous.height);
+    compositor.render(lastFrame);
+  }
+  const png = await new Promise(resolve => canvas.toBlob(resolve, "image/png"));
+  if (!png) throw new Error("썸네일 PNG를 만들지 못했습니다.");
+  return png;
 }
 
 export function setupPlayback(createCompositor) {

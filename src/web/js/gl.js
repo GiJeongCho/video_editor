@@ -150,7 +150,8 @@ export const TRANSITION_TYPES = ["fade", "fadeblack", "fadewhite", "wipeleft", "
 // Copy a framebuffer, scaled when it is smaller (the blurred fill).
 const COPY = HEADER + `
 uniform sampler2D uBase;
-void main() { outColor = vec4(texture(uBase, vLocal * vec2(1.0, -1.0) + vec2(0.0, 1.0)).rgb, 1.0); }`;
+uniform float uBrightness;
+void main() { outColor = vec4(texture(uBase, bufferPoint(vLocal)).rgb * uBrightness, 1.0); }`;
 
 const BLEND_FUNCTIONS = `
 vec3 blendWith(vec3 base, vec3 top, int mode) {
@@ -571,6 +572,7 @@ export function createCompositor(canvas) {
     }
     const u = use("copy", null);
     bind(0, u.uBase, from.texture);
+    gl.uniform1f(u.uBrightness, frame.brightness ?? 1);
     draw();
   }
 

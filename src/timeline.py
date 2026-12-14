@@ -262,6 +262,9 @@ def check_clip(item, kinds):
 
 
 def overlay_spec(kinds, kind):
+    if kind == "fade":
+        return {"type": choice(("fade",)), "start": ticks(), "end": ticks(),
+                "direction": choice(("in", "out"))}
     spec = {
         "type": choice((kind,)), "start": ticks(), "end": ticks(),
         **{key: fraction() for key in ("x", "y", "w", "h")},
@@ -289,7 +292,7 @@ def overlay_spec(kinds, kind):
     return spec
 
 
-OVERLAY_TYPES = ("mosaic", "image", "text", "shape", "video")
+OVERLAY_TYPES = ("mosaic", "image", "text", "shape", "video", "fade")
 
 
 def check_overlay(item, kinds):
@@ -301,7 +304,8 @@ def check_overlay(item, kinds):
     overlay = fields(item, overlay_spec(kinds, kind))
     if overlay["start"] >= overlay["end"]:
         raise ValueError("효과의 끝이 시작보다 앞에 있습니다.")
-    overlay["keys"].sort(key=lambda key: key["t"])
+    if "keys" in overlay:
+        overlay["keys"].sort(key=lambda key: key["t"])
     return overlay
 
 
@@ -354,6 +358,7 @@ def check_edit(data, kinds):
         "overlays": items("overlays", lambda item: check_overlay(item, kinds)),
         "sounds": items("sounds", lambda item: check_sound(item, kinds)),
         "markers": items("markers", lambda item: fields(item, MARKER), 1000),
+        **fields(data, {"thumbnail": ticks(None)}),
         "subtitles": {
             "style": fields(subtitles.get("style") or {}, SUBTITLE_STYLE),
             "items": [fields(item, SUBTITLE) for item in _list(subtitles.get("items", []))],
@@ -427,15 +432,16 @@ def check_project(data, sources, caption_images=None):
     for item in edit["overlays"]:
         if item["type"] in ("text", "shape"):
             raise ValueError("글자와 도형은 그림으로 바꿔 보내야 합니다.")
-        if item["w"] == 0 or item["h"] == 0:
+        if item["type"] != "fade" and (item["w"] == 0 or item["h"] == 0):
             raise ValueError("효과의 크기가 0입니다.")
-        item["end"] = min(item["end"], total)
+        if item["type"] != "fade":
+            item["end"] = min(item["end"], total)
         if "source" in item:
             item["source"] = sources[item["source"]]
             if item["type"] == "video":
                 item["end"] = min(item["end"],
                                   item["start"] + item["source"]["duration"] - item["in"])
-        if item["start"] < item["end"]:
+        if item["start"] < min(item["end"], total):
             overlays.append(item)
 
     sounds = []

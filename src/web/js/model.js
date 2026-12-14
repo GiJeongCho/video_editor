@@ -23,6 +23,7 @@ export const state = {
   sources: {},  // id -> {id, name, path, kind, duration, width, height, frame, audio, ...}
   canvas: null,  // null follows the first clip; else {width, height, fps, background}
   clips: [], overlays: [], sounds: [], markers: [],
+  thumbnail: null,
   subtitles: {style: copy(SUBTITLE_STYLE), items: []},
   tracks: copy(TRACKS),
   bin: [],  // Source ids of every imported file, in import order.
@@ -54,6 +55,7 @@ export function newClip(kind, fields) {
 }
 
 export function newOverlay(type, fields) {
+  if (type === "fade") return {id: newId(), type, ...fields};
   const item = {id: newId(), type, start: 0, end: 0, x: 0, y: 0, w: 0.2, h: 0.2, opacity: 1,
                 fadeIn: 0, fadeOut: 0, blend: "normal", keys: [], ease: false};
   if (type === "mosaic") Object.assign(item, {style: "pixel", strength: 50, shape: "rect"});
@@ -195,6 +197,20 @@ export function alphaAt(item, t) {
 
 export const visibleAt = (item, t) => item.start <= t && t < item.end;
 
+export const fadeName = direction => direction === "in" ? "페이드 인" : "페이드 아웃";
+
+export function pictureBrightness(t) {
+  if (state.tracks.effectsHidden) return 1;
+  let brightness = 1;
+  for (const item of state.overlays) {
+    if (item.type === "fade" && visibleAt(item, t)) {
+      const progress = (t - item.start) / (item.end - item.start);
+      brightness *= item.direction === "in" ? progress : 1 - progress;
+    }
+  }
+  return brightness;
+}
+
 // ---------- edits ----------
 
 // Split the clip under t and return the index of the clip that starts at t.
@@ -238,6 +254,7 @@ function shiftAfter(at, length) {
   }
   for (const item of state.sounds) if (item.start >= at) item.start += length;
   for (const item of state.markers) if (item.t >= at) item.t += length;
+  if (state.thumbnail !== null && state.thumbnail >= at) state.thumbnail += length;
 }
 
 // Change the clip at `index` (its range or speed) and move what follows by
@@ -275,6 +292,9 @@ function collapse(from, to) {
     return [before, after].filter(Boolean);
   });
   for (const item of state.markers) item.t = move(item.t);
+  if (state.thumbnail !== null) {
+    state.thumbnail = state.thumbnail >= from && state.thumbnail < to ? null : move(state.thumbnail);
+  }
 }
 
 export function insertClips(t, pieces) {
@@ -308,7 +328,7 @@ const history = {undo: [], redo: [], pending: null};
 
 export const snapshot = () => JSON.stringify({
   canvas: state.canvas, clips: state.clips, overlays: state.overlays, sounds: state.sounds,
-  markers: state.markers, subtitles: state.subtitles, tracks: state.tracks, bin: state.bin,
+  markers: state.markers, thumbnail: state.thumbnail, subtitles: state.subtitles, tracks: state.tracks, bin: state.bin,
 });
 
 function restore(text) {
@@ -367,6 +387,7 @@ export function toEdit() {
     overlays: state.overlays.map(withoutId),
     sounds: state.sounds.map(withoutId),
     markers: state.markers.map(withoutId),
+    thumbnail: state.thumbnail,
     subtitles: {style: state.subtitles.style, items: state.subtitles.items.map(withoutId)},
     tracks: state.tracks,
     bin: state.bin,
@@ -381,6 +402,7 @@ export function loadEdit(edit, ids) {
   });
   state.canvas = edit.canvas;
   state.clips = edit.clips.map(withSource);
+  state.thumbnail = Number.isInteger(edit.thumbnail) && edit.thumbnail < total() ? edit.thumbnail : null;
   state.overlays = edit.overlays.map(withSource);
   state.sounds = edit.sounds.map(withSource);
   state.markers = edit.markers.map(withSource);

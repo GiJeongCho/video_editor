@@ -29,7 +29,10 @@
         <div id="resources" class="resources-body"></div>
       </aside>
       <section class="panel preview" aria-labelledby="preview-title">
-        <div class="panel-head"><h2 id="preview-title">미리보기</h2><span id="filename" class="muted"></span><button id="canvas-settings" type="button" disabled title="화면 크기·비율·프레임 레이트">화면 설정</button></div>
+        <div class="panel-head"><h2 id="preview-title">미리보기</h2><span id="filename" class="muted"></span>
+          <button id="thumbnail" type="button" disabled>썸네일</button>
+          <button id="canvas-settings" type="button" disabled title="화면 크기·비율·프레임 레이트">화면 설정</button>
+        </div>
         <div id="viewer" class="viewer">
           <div id="empty">
             <div class="play-icon" aria-hidden="true">▶</div>
@@ -101,6 +104,8 @@
           <button id="add-pip" type="button" disabled title="영상 위에 다른 영상을 작게 얹습니다 (크로마키 가능)">화면 속 영상</button>
         </div>
         <div class="group">
+          <button id="fade-in" type="button" disabled title="표시 구간 또는 재생 위치에 화면 페이드 인">페이드 인</button>
+          <button id="fade-out" type="button" disabled title="표시 구간 또는 재생 위치에 화면 페이드 아웃">페이드 아웃</button>
           <button id="freeze" type="button" disabled title="재생 위치의 화면을 2초 동안 멈춰 보여 줍니다">정지 화면</button>
           <button id="add-color" type="button" disabled title="단색 화면 (제목 배경 등)">단색 화면</button>
           <button id="detach-audio" type="button" disabled title="클립의 소리를 소리 트랙으로 떼어 냅니다">오디오 분리</button>
@@ -139,6 +144,19 @@
     <p id="status" role="status"></p>
   </main>
   <aside id="jobs" class="jobs" aria-live="polite" hidden></aside>
+  <dialog id="thumbnail-dialog" class="help-dialog" aria-labelledby="thumbnail-title">
+    <h2 id="thumbnail-title">영상 썸네일</h2>
+    <p id="thumbnail-time"></p>
+    <p class="hint">지정한 위치는 프로젝트에 저장됩니다. PNG에는 그 위치의 편집 화면이 들어갑니다.</p>
+    <div class="buttons">
+      <button id="thumbnail-set" type="button">현재 위치 지정</button>
+      <button id="thumbnail-jump" type="button">지정 위치로 이동</button>
+      <button id="thumbnail-clear" type="button">지정 해제</button>
+      <button id="thumbnail-download" type="button" class="primary">PNG 저장</button>
+    </div>
+    <p id="thumbnail-status" role="status"></p>
+    <form method="dialog"><button>닫기</button></form>
+  </dialog>
   <dialog id="export-dialog" class="help-dialog canvas-dialog" aria-labelledby="export-title">
     <h2 id="export-title">내보내기 설정</h2>
     <form id="export-form">

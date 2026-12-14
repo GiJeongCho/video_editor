@@ -2,6 +2,7 @@
 
 import json
 import shutil
+import struct
 import subprocess
 
 from pages import jump, preview, region_difference, wait_status
@@ -156,3 +157,79 @@ def test_export_dialog_renders_webm_at_custom_size_and_fps(editor, make_video, t
     video, audio = json.loads(probe.stdout)["streams"]
     assert (video["codec_name"], video["width"], video["height"], video["r_frame_rate"]) == ("vp9", 180, 320, "24/1")
     assert audio["codec_name"] == "opus"
+
+
+def test_repeated_mid_clip_fades_match_preview_and_export(editor, make_video, grab, tmp_path):
+    source = tmp_path / "fades.mp4"
+    shutil.copy(make_video("plain.mp4", 6, 6), source)
+    page = editor(source)
+    jump(page, 1)
+    page.click("#fade-out")
+    jump(page, 2)
+    page.click("#mark-in")
+    jump(page, 3)
+    page.click("#mark-out")
+    page.click("#fade-in")
+    jump(page, 4.01)
+    page.click("#mark-in")
+    jump(page, 4.12)
+    page.click("#mark-out")
+    page.click("#fade-out")
+    assert page.locator("#lane-video .clip").count() == 1
+    assert page.locator("#lane-effects .fade").count() == 3
+    page.click("#export")
+    wait_status(page, "저장했습니다")
+    output = source.with_name("fades-편집.mp4")
+    samples = [(0.5, 1), (1.5, 0.5), (2.0, 0), (2.5, 0.5), (3.5, 1),
+               (4.033333, 1 - 23_333 / 110_000), (4.5, 1)]
+    for second, brightness in samples:
+        jump(page, second)
+        width, height, shown = preview(page)
+        assert page.evaluate("window.__editor.lastFrame().brightness") == brightness
+        box = (0, 0, width, height)
+        assert region_difference(shown, grab(output, second), width, box) < 9, second
+
+
+def test_saved_thumbnail_uses_the_selected_edited_frame(editor, make_video, tools, tmp_path):
+    source = tmp_path / "thumb.mp4"
+    shutil.copy(make_video("plain.mp4", 6, 6), source)
+    page = editor(source)
+    jump(page, 1)
+    page.click("#fade-out")
+    jump(page, 1.5)
+    width, height, expected = preview(page)
+    page.click("#thumbnail")
+    page.click("#thumbnail-set")
+    page.locator("#thumbnail-dialog form button").click()
+    assert "00:01.50" in page.locator(".thumbnail-marker").get_attribute("title")
+
+    project = tmp_path / "thumb.vedit"
+    page.route("**/api/project/save", lambda route: route.continue_(
+        post_data=json.dumps({**route.request.post_data_json, "path": str(project)})))
+    page.click("#save-project")
+    wait_status(page, "프로젝트를 저장했습니다")
+    saved = json.loads(project.read_text(encoding="utf-8"))
+    assert saved["thumbnail"] == 1_500_000 and saved["overlays"][0]["type"] == "fade"
+    page.route("**/api/project/open", lambda route: route.continue_(post_data=json.dumps({"path": str(project)})))
+    page.click("#open-project")
+    wait_status(page, "thumb.vedit을(를) 열었습니다")
+    jump(page, 4)
+    page.click("#thumbnail")
+    with page.expect_download(timeout=10_000) as download:
+        page.click("#thumbnail-download")
+    png = tmp_path / download.value.suggested_filename
+    download.value.save_as(png)
+    assert struct.unpack(">II", png.read_bytes()[16:24]) == (1280, 720)
+    actual = subprocess.run([tools.ffmpeg, "-v", "error", "-i", str(png), "-vf", f"scale={width}:{height}",
+                             "-frames:v", "1", "-f", "rawvideo", "-pix_fmt", "rgb24", "-"],
+                            capture_output=True, check=True).stdout
+    assert region_difference(expected, actual, width, (0, 0, width, height)) < 8
+    page.locator("#thumbnail-dialog form button").click()
+    jump(page, 0)
+    page.click("#mark-in")
+    jump(page, 0.5)
+    page.click("#mark-out")
+    page.click("#delete-range")
+    assert "00:01.00" in page.locator(".thumbnail-marker").get_attribute("title")
+    page.click("#undo")
+    assert "00:01.50" in page.locator(".thumbnail-marker").get_attribute("title")

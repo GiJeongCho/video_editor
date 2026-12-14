@@ -4,7 +4,7 @@
 // effects and sounds move and stretch; an empty lane drag picks items in a box.
 
 import {US, $, app, clamp, clock, element} from "./util.js";
-import {MIN_ITEM, allSelected, beginChange, clipStart, endChange, find, frameOf, isPicked, isVideo,
+import {MIN_ITEM, allSelected, beginChange, clipStart, endChange, fadeName, find, frameOf, isPicked, isVideo,
         markedRange, retimeClip, snapshot, restoreSnapshot, span, state, total} from "./model.js";
 
 const PAD = 12;  // Timeline padding before 0:00, in pixels.
@@ -58,6 +58,7 @@ export function clipLabel(clip) {
 }
 
 export function overlayLabel(item) {
+  if (item.type === "fade") return fadeName(item.direction);
   if (item.type === "mosaic") return item.style === "pixel" ? "모자이크" : "흐림";
   if (item.type === "text") return `“${item.text}”`;
   if (item.type === "shape") return {rect: "사각형", ellipse: "원", arrow: "화살표", line: "선"}[item.shape];
@@ -104,6 +105,12 @@ export function renderTimeline() {
     if (marker.name) node.append(element("span", {className: "marker-name", textContent: marker.name}));
     ruler.append(node);
   }
+  if (state.thumbnail !== null) {
+    const title = `썸네일 ${clock(state.thumbnail)}`;
+    ruler.append(element("button", {type: "button", className: "thumbnail-marker", textContent: "◆",
+                                   title, ariaLabel: title, style: `left:${x(state.thumbnail)}px`,
+                                   onclick: () => { app.pause(); app.seek(state.thumbnail); }}));
+  }
 
   const tones = new Map();
   const videoLane = $("lane-video");
@@ -134,7 +141,8 @@ export function renderTimeline() {
     const node = block("overlay", item.type, item.id, item.start, item.end - item.start, label,
                        `${label}\n${clock(item.start)} – ${clock(item.end)}`);
     node.style.top = 3 + effectRows.placed.get(item.id) * ROW + "px";
-    if (item.keys.length) {
+    if (item.type === "fade") node.dataset.direction = item.direction;
+    if (item.keys?.length) {
       for (const key of item.keys) {
         node.append(element("span", {className: "keyframe", style: `left:${key.t / US * view.pps}px`}));
       }
@@ -451,6 +459,7 @@ function dragItem(event, node, kind) {
       delta = snap(first + delta, skip) - first;
       const earliest = Math.min(...origins.map(each => each.start));
       delta = Math.max(delta, -earliest);
+      for (const was of origins) if (was.type === "fade") delta = Math.min(delta, length - was.end);
       group.forEach(({kind: each, item: target}, i) => {
         const was = origins[i];
         target.start = Math.round(clamp(was.start + delta, 0, Math.max(0, length - MIN_ITEM)));
@@ -534,6 +543,7 @@ function boxSelect(event) {
 
 content.addEventListener("pointerdown", event => {
   if (!state.clips.length || event.button !== 0) return;
+  if (event.target.closest(".thumbnail-marker")) return;
   const markerNode = event.target.closest(".marker");
   if (markerNode) { dragMarker(event, markerNode); return; }
   if (event.target.closest(".ruler")) {

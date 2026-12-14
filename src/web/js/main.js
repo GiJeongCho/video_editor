@@ -1,11 +1,11 @@
 // Wires the page together: buttons, shortcuts, and redrawing after edits.
 
 import {US, $, app, clamp, clock, element, frameClock, parseClock, post, setStatus} from "./util.js";
-import {MIN_ITEM, allSelected, canRedo, canUndo, change, clipStart, frameOf, insertClips, isVideo,
+import {MIN_ITEM, allSelected, canRedo, canUndo, change, clipStart, fadeName, frameOf, insertClips, isVideo,
         locate, markedRange, newClip, newId, newOverlay, newSound, outputSize, redo, removeRange,
         selected, span, splitAt, state, total, undo} from "./model.js";
 import {createCompositor} from "./gl.js";
-import {engine, forgetClipFrame, pause, play, renderFrame, seek, setRate, setupPlayback, showFrame,
+import {compositor, engine, forgetClipFrame, pause, play, renderFrame, seek, setRate, setupPlayback, showFrame,
         shuttleBack, stopReverse, syncMedia, togglePlay} from "./playback.js";
 import {isDrawing, layoutStage, renderLayer, startDrawing, stopDrawing, updateLayer} from "./stage.js";
 import {renderTimeline, setZoom, showItem, updatePlayhead, view} from "./timeline.js";
@@ -18,6 +18,7 @@ import {dirty, offerRestore, openFile, openProject, pickFile, renderTitle, resto
 import {exportVideo, openExportOptions} from "./jobs.js";
 import {renderPanel} from "./panels.js";
 import {TEXT_TEMPLATES, textWidth} from "./text.js";
+import {openThumbnail} from "./thumbnail.js";
 import "./captions.js";
 import "./audio.js";
 
@@ -98,6 +99,8 @@ function renderControls() {
   enable("add-pip", idle && has);
   enable("add-shape", has && !busy);
   enable("canvas-settings", has && !busy);
+  enable("thumbnail", has && !busy && Boolean(compositor));
+  for (const id of ["fade-in", "fade-out"]) enable(id, has && !busy && !state.tracks.effectsLocked);
   const clip = state.clips.length ? state.clips[locate(state.playhead).index] : null;
   enable("freeze", idle && Boolean(clip && isVideo(clip)));
   const chosen = state.selection?.kind === "clip" ? selected() : null;
@@ -286,6 +289,25 @@ function addOverlay(type, fields, at = null) {
     state.picked = [];
   });
   showItem(added);
+}
+
+function addFade(direction) {
+  const length = total();
+  if (!length || state.tracks.effectsLocked) return;
+  const at = clamp(state.playhead, 0, Math.max(0, length - US));
+  const marks = markedRange();
+  const [start, end] = marks && marks[0] < length
+    ? [marks[0], Math.min(marks[1], length)]
+    : [at, Math.min(length, at + US)];
+  pause();
+  change(() => {
+    const item = newOverlay("fade", {direction, start, end});
+    state.overlays.push(item);
+    state.selection = {kind: "overlay", id: item.id};
+    state.picked = [];
+  });
+  app.seek(start);
+  setStatus(`${fadeName(direction)} · ${clock(start)} – ${clock(end)}`);
 }
 
 function toggleMosaicDraw() {
@@ -741,6 +763,7 @@ const actions = {
   "add-marker": addMarker, "add-mosaic": toggleMosaicDraw, "add-image": addImage, "add-text": () => addText(),
   "add-sound": addSound, freeze: freezeFrame, "add-color": addColorClip, "detach-audio": detachAudio,
   "add-shape": addShape, "add-pip": addPip, "canvas-settings": openCanvasDialog,
+  "fade-in": () => addFade("in"), "fade-out": () => addFade("out"), thumbnail: openThumbnail,
   "zoom-in": () => setZoom(1.5), "zoom-out": () => setZoom(1 / 1.5), "zoom-fit": () => setZoom(null),
   snap: () => { view.snap = !view.snap; renderControls(); },
   play: togglePlay, undo, redo, export: () => exportVideo(), "export-options": openExportOptions, help: showHelp,
